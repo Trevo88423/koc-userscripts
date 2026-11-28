@@ -8379,6 +8379,170 @@
     }
   }
 
+  // ==================== RECON REPORT ??? FILL (#180) ====================
+  // A recon report hides some cells as ???. Fill them with what our alliance's
+  // own recons last showed (the roster's Tools data, from the official Alliance
+  // API), in blue with the reading's age, the way the Military Stats fill does.
+  // Display only: runs after the collector has read the page, never sends what
+  // it fills, and never touches Treasury or Projected Income (gold).
+
+  // Recon report label → the API sheet's field name
+  const RECON_FILL_LABELS = {
+    'covert skill': 'CovertSkill', 'sentry skill': 'SentrySkill', 'siege technology': 'Siege',
+    'toxic infusion level': 'ToxicInfusionLevel', 'viperbane vigilance level': 'ViperbaneVigilanceLevel',
+    'shadowmeld level': 'ShadowmeldLevel', 'sentinel vigil level': 'SentinelVigilLevel',
+    'economy': 'Economy', 'technology': 'Technology',
+    'experience per turn': 'ExperienceLevel', 'soldier per turn': 'Spm',
+    'attack turns': 'AttackTurns', 'experience': 'Experience',
+    'attack soldiers': 'AttackSoldiers', 'attack mercenaries': 'AttackMercs',
+    'defense soldiers': 'DefenseSoldiers', 'defense mercenaries': 'DefenseMercs',
+    'covert spies': 'Spies', 'sentries': 'Sentries', 'venomweavers': 'Venomweavers',
+    'serpentwardens': 'Serpentwardens', 'thieves': 'Thieves', 'rangers': 'Rangers',
+    'hostage total': 'TotalHostages', 'hostage deaths': 'HostagesDeath',
+    'untrained': 'UntrainedSoldiers', 'untrained mercenaries': 'UntrainedMercs',
+    'strike action': 'Strike', 'defensive action': 'Defense', 'spy rating': 'Spy', 'sentry rating': 'Sentry',
+    'poison rating': 'PoisonRating', 'antidote rating': 'AntidoteRating',
+    'theft rating': 'TheftRating', 'vigilance rating': 'VigilanceRating'
+  };
+
+  function reconFillAge(iso) {
+    if (!iso) return '';
+    const ms = new Date(getKoCServerTimeUTC()) - new Date(iso);
+    if (!isFinite(ms)) return '';
+    const m = Math.floor(ms / 60000), h = Math.floor(ms / 3600000), d = Math.floor(ms / 86400000);
+    return m < 1 ? 'just now' : m < 60 ? `${m}m ago` : h < 24 ? `${h}h ago` : `${d}d ago`;
+  }
+
+  // Put a filled value into a cell: blue, with the age in small type.
+  function reconFillCell(cell, text, iso, title) {
+    const span = document.createElement('span');
+    span.style.color = '#99f';
+    span.dataset.dcFilled = '1';
+    span.title = title || ('Last known from our alliance\'s recons' + (iso ? ', ' + convertUTCToKoCServerTime(iso) : ''));
+    span.textContent = text;
+    const age = reconFillAge(iso);
+    if (age) {
+      const small = document.createElement('span');
+      small.style.fontSize = '9px';
+      small.textContent = ` (${age})`;
+      span.appendChild(small);
+    }
+    // Write inside the innermost element (Military Stats wraps values in
+    // <font size="2">), so the game's own size and layout stay
+    let target = cell;
+    while (target.children.length === 1 && target.firstElementChild.textContent.trim() === target.textContent.trim()) {
+      target = target.firstElementChild;
+    }
+    target.textContent = '';
+    target.appendChild(span);
+  }
+
+  const reconNum = (t) => {
+    const s = String(t || '').replace(/[,\s]/g, '');
+    return /^\d+(\.\d+)?$/.test(s) ? Number(s) : null;
+  };
+  const isHidden = (t) => String(t || '').includes('???');
+
+  // Which known weapon each page line is. Named lines first; then a hidden
+  // name is the one weapon that fits its type, maximum strength and count and
+  // that no other line names. Ambiguous lines stay as they are.
+  function matchReconWeapons(lines, known) {
+    const taken = new Set(lines.filter(l => l.name).map(l => l.name.toLowerCase()));
+    const byName = new Map(known.map(w => [w.name.toLowerCase(), w]));
+    const out = lines.map(l => (l.name ? byName.get(l.name.toLowerCase()) || null : null));
+    let changed = true;
+    while (changed) {
+      changed = false;
+      lines.forEach((l, i) => {
+        if (out[i] || l.name) return;
+        let c = known.filter(w => !taken.has(w.name.toLowerCase()) &&
+          (!l.type || w.type === l.type) && (l.max == null || w.max === l.max));
+        if (c.length > 1 && l.qty != null) {
+          const same = c.filter(w => w.qty === l.qty);
+          if (same.length === 1) c = same;
+        }
+        if (c.length === 1) { out[i] = c[0]; taken.add(c[0].name.toLowerCase()); changed = true; }
+      });
+    }
+    return out;
+  }
+
+  async function fillReconPageFromRoster() {
+    // Only a successful recon report has an Army Breakdown and a Weapons list
+    const hasReport = [...document.querySelectorAll('th')].some(th => /Army Breakdown/i.test(th.textContent));
+    if (!hasReport) return;
+    if (!document.body.textContent.includes('???')) return;
+    const link = [...document.querySelectorAll('a[href*="stats.php?id="]')].find(a => /id=\d+/.test(a.href));
+    const id = link && link.href.match(/id=(\d+)/)[1];
+    if (!id) return;
+
+    const data = await auth.apiCall('read', `players/${id}/recon-fill`);
+    if (!data || data.error) { debugLog('ℹ️ Recon fill: nothing known', id, data && data.error); return; }
+    const figs = data.figures || {};
+    let filled = 0;
+
+    // Label | value rows (Military Stats, upgrades, Usable Resources, Army Breakdown)
+    for (const row of document.querySelectorAll('tr')) {
+      const cells = row.querySelectorAll(':scope > td');
+      if (cells.length !== 2) continue;
+      if (cells[1].querySelector('[data-dc-filled]')) continue;
+      const label = (cells[0].innerText || '').trim().replace(/:$/, '').toLowerCase();
+      const field = RECON_FILL_LABELS[label];
+      if (!field || !isHidden(cells[1].innerText)) continue;
+      const f = figs[field];
+      if (!f) continue;
+      let text;
+      if (field === 'Technology') {
+        if (f.value == null) continue;
+        // The page shows "Irrigation  (x 1.63)"
+        text = (data.tech_name || `Level ${f.value}`) + (data.tech_multiplier ? ` (x ${data.tech_multiplier})` : '');
+      } else if (f.text) text = f.text;
+      else if (f.value != null) text = f.value.toLocaleString();
+      else continue;
+      reconFillCell(cells[1], text, f.at);
+      filled++;
+    }
+
+    // Weapons: Name | Type | Quantity | Strength
+    const known = Array.isArray(data.weapons) ? data.weapons : [];
+    const head = [...document.querySelectorAll('tr')].find(tr => {
+      const t = [...tr.children].map(c => (c.textContent || '').trim().toLowerCase());
+      return t.length === 4 && t[0] === 'name' && t[1] === 'type' && t[2] === 'quantity' && t[3] === 'strength';
+    });
+    if (head && known.length) {
+      const rows = [];
+      for (let tr = head.nextElementSibling; tr; tr = tr.nextElementSibling) {
+        const c = tr.querySelectorAll(':scope > td');
+        if (c.length !== 4) continue;
+        const str = (c[3].innerText || '').trim().split('/');
+        rows.push({
+          cells: c,
+          name: isHidden(c[0].innerText) ? null : c[0].innerText.trim(),
+          type: isHidden(c[1].innerText) ? null : c[1].innerText.trim().toLowerCase(),
+          qty: isHidden(c[2].innerText) ? null : reconNum(c[2].innerText),
+          strength: isHidden(str[0]) ? null : reconNum(str[0]),
+          max: str.length > 1 && !isHidden(str[1]) ? reconNum(str[1]) : null,
+          strengthHidden: isHidden(c[3].innerText)
+        });
+      }
+      const match = matchReconWeapons(rows, known);
+      rows.forEach((r, i) => {
+        const w = match[i];
+        if (!w) return;
+        if (!r.name) { reconFillCell(r.cells[0], w.name, w.seen_at, 'Worked out from its type, strength and what our recons have seen them hold'); filled++; }
+        if (!r.type) { reconFillCell(r.cells[1], w.type.charAt(0).toUpperCase() + w.type.slice(1), null, 'From the weapon'); filled++; }
+        if (r.qty == null && w.qty != null) { reconFillCell(r.cells[2], w.qty.toLocaleString(), w.qty_at); filled++; }
+        if (r.strengthHidden) {
+          const s = r.strength != null ? r.strength : w.strength;
+          reconFillCell(r.cells[3], `${s == null ? '???' : s.toLocaleString()}/${w.max.toLocaleString()}`, r.strength != null ? null : w.seen_at);
+          filled++;
+        }
+      });
+    }
+
+    if (filled) debugLog(`✅ Recon fill: ${filled} ??? cells filled from our alliance's recons`);
+  }
+
   // Fill Shared Recon Info table with data from API for "???" values (stats.php only)
   async function fillSharedReconInfoFromAPI(playerId) {
     try {
@@ -12622,6 +12786,8 @@
     { f: ['sync:recon', 'top-stats-panel'], label: 'collectFromRewardsPage', when: () => onPage("rewards.php"), run: () => collectFromRewardsPage() },
     { f: 'recon-display', label: 'addMaxAttacksRecon', when: () => onPage("inteldetail.php"), run: () => addMaxAttacksRecon() },
     { f: ['sync:recon', 'recon-display'], label: 'collectFromIntelDetailPage', when: () => onPage("inteldetail.php"), run: () => collectFromIntelDetailPage() },
+    // After the collector has read the page, so a filled cell is never sent as a fresh reading
+    { f: 'recon-display', label: 'fillReconPageFromRoster', when: () => onPage("inteldetail.php"), run: () => fillReconPageFromRoster() },
     // Collect visible stats first (before filling ??? from API)
     { f: 'sync:recon', label: 'collectFromStatsPage', when: () => onPage("stats.php"), run: () => collectFromStatsPage() },
     { f: 'recon-display', label: 'enhanceSharedReconInfoTable', when: () => onPage("stats.php"), run: () => enhanceSharedReconInfoTable() },
