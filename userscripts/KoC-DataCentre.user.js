@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KoC Data Centre
 // @namespace    trevo88423
-// @version      3.1.0
+// @version      3.2.0
 // @description  Sweet Revenge alliance tool for Kings of Chaos. Adds display panels and calculators to game pages, and can share the stats you see with the Sweet Revenge roster. Every feature and every data share can be switched off from ⚙ Data Centre in the sidebar.
 // @author       Blackheart
 // @match        https://www.kingsofchaos.com/*
@@ -61,7 +61,7 @@
   // ==================== VERSION CHECK ====================
   // Check if this script version is allowed to run
   const SCRIPT_NAME = 'koc-data-centre';
-  const SCRIPT_VERSION = '3.1.0'; // Must match @version above
+  const SCRIPT_VERSION = '3.2.0'; // Must match @version above
   const API_URL = "https://koc-roster-api-production.up.railway.app";   // the Sweet Revenge server
   // What the API said about the public release: { latestVersion, updateUrl,
   // isLatest }, or null when it could not say. The sidebar box and the ⚙ panel
@@ -4089,6 +4089,8 @@
     const info = readStatsInfoTable();
     if (info.race) { stats.race = info.race; stats.raceTime = now; }
     if (info.rank) { stats.rank = info.rank; stats.rankTime = now; }
+    // Fortification is never in recons; this box is the only place it shows (#184)
+    if (info.fortification) { stats.fortification = info.fortification; stats.fortificationTime = now; }
     // Alt Watch: commander chain, signup time, previous-era rank
     let infoRead = false;
     for (const k of ['commanderId', 'commanderName', 'supremeCommanderId', 'supremeCommanderName', 'signupAt', 'previousEraRank']) {
@@ -4126,7 +4128,7 @@
 
     // Count collected fields (exclude time fields)
     const fields = Object.keys(stats).filter(key => !key.endsWith('Time'));
-    const statCount = fields.filter(key => key !== 'race' && key !== 'rank').length;
+    const statCount = fields.filter(key => key !== 'race' && key !== 'rank' && key !== 'fortification').length;
 
     if (!fields.length) {
       debugLog(`ℹ️ Stats page: nothing to collect for player ${playerId} (all ??? and no Information table)`);
@@ -4145,7 +4147,8 @@
    *
    *   Name: … | Alliance: … | Race: Dwarves | Nobody tosses a Dwarf! | Rank: 121
    *
-   * Only race and rank are taken. Name and alliance are deliberately left
+   * Race, rank, Fortifications and the Alt Watch lines are taken (Fortification
+   * is in no recon, #184). Name and alliance are deliberately left
    * alone — those have their own trusted collectors, and a bad scrape of the
    * name field would overwrite the roster's name.
    */
@@ -4163,6 +4166,9 @@
       if (label === 'race:') {
         const race = value.split('|')[0].trim();
         if (race) out.race = race;
+      } else if (label === 'fortifications:') {
+        // "Citadel": the level's name; the server turns it into a level
+        if (value !== '???' && value.length <= 40) out.fortification = value;
       } else if (label === 'rank:') {
         // "Rank:" exactly — never "Previous Era Rank:" or "Highest Rank:".
         // Digits only: KoC comma-formats ranks over 999 and parseInt("1,039")
