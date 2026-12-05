@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KoC Data Centre
 // @namespace    trevo88423
-// @version      3.2.0
+// @version      3.4.6
 // @description  Sweet Revenge alliance tool for Kings of Chaos. Adds display panels and calculators to game pages, and can share the stats you see with the Sweet Revenge roster. Every feature and every data share can be switched off from ⚙ Data Centre in the sidebar.
 // @author       Blackheart
 // @match        https://www.kingsofchaos.com/*
@@ -61,7 +61,7 @@
   // ==================== VERSION CHECK ====================
   // Check if this script version is allowed to run
   const SCRIPT_NAME = 'koc-data-centre';
-  const SCRIPT_VERSION = '3.2.0'; // Must match @version above
+  const SCRIPT_VERSION = '3.4.6'; // Must match @version above
   const API_URL = "https://koc-roster-api-production.up.railway.app";   // the Sweet Revenge server
   // What the API said about the public release: { latestVersion, updateUrl,
   // isLatest }, or null when it could not say. The sidebar box and the ⚙ panel
@@ -3325,31 +3325,48 @@
    * game's own "damage per sab" figure is taken rather than assumed.
    */
   function parseWarListPage() {
-    const table = [...document.querySelectorAll('table')].filter(t => {
-      const ths = [...t.querySelectorAll('th')].map(th => th.textContent.trim().toLowerCase());
-      return ths.includes('aat') && ths.some(h => h.startsWith('recommended'));
-    }).pop();
+    // Only a table's OWN rows and cells count. warlistv4.php puts a hidden
+    // "War Statistics" table inside every player's first cell, and the page is
+    // laid out in tables too, so querySelectorAll('th' / 'td') would mix in
+    // other tables' headers and cells and no row would line up.
+    const ownRows = (t) => [...t.rows];
+    const headRow = (t) => ownRows(t).find((r) => [...r.cells].some((c) => c.tagName === 'TH'));
+    const ownHeads = (t) => {
+      const r = headRow(t);
+      return r ? [...r.cells].map((c) => c.textContent.trim().toLowerCase()) : [];
+    };
+    const table = document.querySelector('table.wlv4-targets-table') ||
+      [...document.querySelectorAll('table')].filter(t => {
+        const ths = ownHeads(t);
+        return ths.includes('aat') && ths.some(h => h.startsWith('recommended'));
+      }).pop();
     if (!table) return [];
 
     // Columns by header name, never by fixed position: a dropped cell would
     // shift every value one place left.
-    const heads = [...table.querySelectorAll('th')].map(th => th.textContent.trim().toLowerCase());
+    const heads = ownHeads(table);
     const col = {};
     heads.forEach((h, i) => {
       // The membership columns are compared with spaces and punctuation
       // stripped: "My 24hr Sabs" and "Time Added / Reason" are the kind of
       // header a <br> gets put into, and textContent flattens a <br> to nothing.
       const k = h.replace(/[^a-z0-9]/g, '');
-      if (h === 'name') col.name = i;
+      if (h === 'name' || k === 'playeralliance') col.name = i;
       else if (h === 'sentry') col.sentry = i;
       else if (h.startsWith('recommended')) col.weapon = i;
       else if (h === 'aat') col.aat = i;
-      else if (h.startsWith('last sab')) col.lastSab = i;
+      else if (k === 'damagepersab') col.sabGold = i;               // warlistv4: its own column
+      else if (h.startsWith('last sab') || k.startsWith('lastsuccessfulsab')) col.lastSab = i;
       else if (k.startsWith('my24hr') && k.includes('sab')) col.mySab = i;
       else if (k.startsWith('my24hr') && k.includes('poison')) col.myPoison = i;
       else if (k.startsWith('my24hr') && k.includes('theft')) col.myTheft = i;
+      else if (k === 'my24h' || k === 'my24hr') col.my24h = i;      // warlistv4: one cell for all three
       else if (k.startsWith('timeadded')) col.added = i;
+      else if (k === 'reasons' || k === 'reason') col.reasons = i;  // warlistv4: reason without a time
     });
+    // warlistv4.php (Era 24) names its first column "Player / Alliance" and
+    // links the alliance there too, so only the player's own link is a name.
+    const v4 = () => col.name != null && heads[col.name].replace(/[^a-z0-9]/g, '') === 'playeralliance';
     if (col.sentry == null && col.aat == null) return [];
 
     const firstNum = (s) => {
@@ -3375,10 +3392,12 @@
     const tailText = (el) => !el ? '' :
       [...el.childNodes].filter((n) => n.nodeType === 1).map((n) => n.textContent || '').join(' ');
     const ageMs = (s) => {
-      const m = String(s).match(/\((\d+)\s*(min|mins|h|hr|hrs|d|day|days)\)/i);
+      // "(2min)" on the old War List; warlistv4.php prints a bare "2m" / "3h".
+      const m = String(s).match(/\((\d+)\s*(min|mins|h|hr|hrs|d|day|days)\)/i) ||
+        String(s).trim().match(/^(\d+)\s*(m|min|mins|h|hr|hrs|d|day|days)$/i);
       if (!m) return null;
       const n = parseInt(m[1], 10), u = m[2].toLowerCase();
-      return u.startsWith('min') ? n * 60000 : u.startsWith('d') ? n * 86400000 : n * 3600000;
+      return u.startsWith('m') ? n * 60000 : u.startsWith('d') ? n * 86400000 : n * 3600000;
     };
     // A "My 24hr" cell exactly as shown — "None", "6/9", or a <span>MAXED</span>.
     // It goes to the server raw and is parsed there, in one place.
@@ -3388,8 +3407,10 @@
     };
 
     const out = [];
-    for (const tr of [...table.querySelectorAll('tr')].slice(1)) {
-      const tds = tr.querySelectorAll('td');
+    const hr = headRow(table);
+    for (const tr of ownRows(table)) {
+      if (tr === hr) continue;
+      const tds = tr.cells;
       if (tds.length !== heads.length) continue;  // only trust rows that line up
       const link = [...tr.querySelectorAll('a[href*="id="]')]
         .find(a => /stats\.php|attack\.php|warlist_player\.php/.test(a.getAttribute('href') || ''));
@@ -3401,34 +3422,62 @@
       const aatText = ((aatCell || {}).innerText || '').replace(/,/g, '');
       // Structural read first, flattened text only as a fallback if the page
       // ever stops using the <br> + <span> shape.
-      const sentry = leadNum(sentryCell) ?? firstNum(sentryText);
+      // warlistv4.php wraps the number in a hover span: "4,708,821 <age>2m</age> <tooltip>"
+      const sentryHint = sentryCell && sentryCell.querySelector('.wlv4-hint');
+      const sentry = leadNum(sentryHint || sentryCell) ?? firstNum(sentryText);
       const aat = leadNum(aatCell) ?? firstNum(aatText);
       const goldText = tailText(aatCell) || aatText;
-      const gold = parseInt(String((goldText.match(/([\d,]+)\s*damage per sab/i) || [])[1] || '').replace(/,/g, ''), 10);
+      let gold = parseInt(String((goldText.match(/([\d,]+)\s*damage per sab/i) || [])[1] || '').replace(/,/g, ''), 10);
+      if (!Number.isFinite(gold) && col.sabGold != null) {
+        const g = leadNum(tds[col.sabGold]) ?? firstNum((tds[col.sabGold] || {}).textContent || '');
+        if (g !== null) gold = g;
+      }
       const nameCell = tds[col.name];
-      const nameLink = nameCell && nameCell.querySelector('a');
-      const allianceSpan = nameCell && nameCell.querySelector('span');
+      const nameLink = !nameCell ? null : v4()
+        ? [...nameCell.querySelectorAll('a[href*="id="]')].find(a => /stats\.php|attack\.php|warlist_player\.php/.test(a.getAttribute('href') || '') && (a.getAttribute('href').match(/id=(\d+)/) || [])[1] === id) || null
+        : nameCell.querySelector('a');
+      // v4 names the alliance in its own div ("No alliance" when there is
+      // none); its spans are source icons and tooltips, never the alliance.
+      const allianceEl = !nameCell ? null : v4()
+        ? nameCell.querySelector('.wlv4-player-alliance')
+        : nameCell.querySelector('span');
+      const allianceText = allianceEl ? allianceEl.textContent.trim() : '';
       const added = parseWarListAdded(tds[col.added] ? tds[col.added].textContent : '');
+      if (!added.reason && col.reasons != null) {
+        const rc = tds[col.reasons];
+        const chips = rc ? [...rc.querySelectorAll('.wlv4-reason-chip')] : [];
+        if (chips.length) {
+          // v4: the reasons are chips; "Added on:" sits in a chip's tooltip.
+          added.reason = chips.map((c) => c.textContent.trim()).filter(Boolean).join(', ') || null;
+          const on = (rc.textContent || '').match(/Added on:\s*(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})/i);
+          if (!added.addedAt && on) added.addedAt = on[1];
+        } else {
+          added.reason = cellText(rc);
+        }
+      }
+      const my24 = col.my24h != null ? parseWarListMy24h(tds[col.my24h]) : null;
 
       out.push({
         id,
         // The game hides the name on some rows; the id still identifies them,
         // so never write an empty name over a good one.
         name: nameLink && nameLink.textContent.trim() ? nameLink.textContent.trim() : null,
-        alliance: allianceSpan && allianceSpan.textContent.trim() ? allianceSpan.textContent.trim() : null,
+        alliance: allianceText && !/^no alliance$/i.test(allianceText) ? allianceText : null,
         sentry,
-        sentryAgeMs: ageMs(tailText(sentryCell) || sentryText),
+        sentryAgeMs: sentryHint ? v4Age(sentryCell) : ageMs(tailText(sentryCell) || sentryText),
         weapon: ((tds[col.weapon] || {}).textContent || '').trim() || null,
         aat,
         sabGold: Number.isFinite(gold) ? gold : null,
-        lastSab: parseLastSab(tds[col.lastSab], leadNum, tailText, ageMs),
+        lastSab: (tds[col.lastSab] && tds[col.lastSab].querySelector('.wlv4-tooltip'))
+          ? parseLastSabV4(tds[col.lastSab])
+          : parseLastSab(tds[col.lastSab], leadNum, tailText, ageMs),
         // War List membership: when they were put on the list (KoC server
         // time, converted on the server) and why, and the viewer's OWN "My
         // 24hr" counters on them. "MAXED" there means the viewer's 10 attempts
         // are used — it says nothing about the target's damage cap.
         addedAt: added.addedAt,
         reason: added.reason,
-        my24h: {
+        my24h: my24 || {
           sab: cellText(tds[col.mySab]),
           poison: cellText(tds[col.myPoison]),
           theft: cellText(tds[col.myTheft])
@@ -3453,6 +3502,56 @@
   }
 
   /**
+   * KoC server time ("2026-12-03 21:49" or with seconds) is UTC since Era 24.
+   */
+  function koCServerTimeMs(text) {
+    const m = String(text || '').match(/(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2})(:\d{2})?/);
+    if (!m) return null;
+    const t = Date.parse(`${m[1]}T${m[2]}${m[3] || ':00'}Z`);
+    return Number.isFinite(t) ? t : null;
+  }
+
+  /**
+   * warlistv4.php intel cell: the tooltip says "Observed: 2026-12-05 07:09:33",
+   * which is exact; the "2m" / "3h" chip is the fallback.
+   */
+  function v4Age(cell) {
+    if (!cell) return null;
+    const tip = cell.querySelector('.wlv4-tooltip');
+    const seen = tip && (tip.textContent || '').match(/Observed:\s*(\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?)/i);
+    const t = seen ? koCServerTimeMs(seen[1]) : null;
+    if (t !== null) return Math.max(0, Date.now() - t);
+    const chip = cell.querySelector('.wlv4-intel-age');
+    const m = chip && (chip.textContent || '').trim().match(/^(\d+)\s*(m|min|mins|h|hr|hrs|d|day|days)$/i);
+    if (!m) return null;
+    const n = parseInt(m[1], 10), u = m[2].toLowerCase();
+    return u.startsWith('m') ? n * 60000 : u.startsWith('d') ? n * 86400000 : n * 3600000;
+  }
+
+  /**
+   * warlistv4.php last sab: the cell shows only who ("Blackheart-SR"); the
+   * tooltip holds "Weapon: Ethereal Grasp / Quantity: 13 / Time: 2026-12-03 21:49".
+   */
+  function parseLastSabV4(cell) {
+    const tip = cell.querySelector('.wlv4-tooltip');
+    const t = (tip.innerText || tip.textContent || '').replace(/\s+/g, ' ');
+    const q = t.match(/Quantity:\s*([\d,]+)/i);
+    if (!q) return null;
+    const w = t.match(/Weapon:\s*(.*?)\s*(?:Quantity:|Time:|$)/i);
+    const when = t.match(/Time:\s*(\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?)/i);
+    const at = when ? koCServerTimeMs(when[1]) : null;
+    const hint = tip.parentElement;
+    const by = hint ? [...hint.childNodes].filter((n) => n !== tip).map((n) => n.textContent || '').join('').trim() : '';
+    return {
+      weapons: parseInt(q[1].replace(/,/g, ''), 10),
+      weapon: w && w[1] ? w[1].trim() : null,
+      by: by || null,
+      agoMs: at !== null ? Math.max(0, Date.now() - at) : null,
+      gold: null
+    };
+  }
+
+  /**
    * "5,148 Lookout Tower by Spook-SR (1d)" — amount, weapon, who, how long ago.
    * "0 Nunchaku by Cranz-SR (1d)" is a sab that took nothing, and "None" means
    * nobody has sabbed them at all.
@@ -3473,6 +3572,26 @@
       agoMs: ageMs(tailText(cell)),
       gold: null
     };
+  }
+
+  /**
+   * warlistv4.php folds the three "My 24hr" columns into one "My 24h" cell. Only
+   * a cell that NAMES each counter is read ("Sab 6/9", "Poison: None",
+   * "Theft MAXED"); anything else gives nulls, which the server skips rather
+   * than overwriting good counters with a guess.
+   */
+  function parseWarListMy24h(cell) {
+    const out = { sab: null, poison: null, theft: null };
+    if (!cell) return out;
+    const t = (cell.innerText || cell.textContent || '').replace(/\s+/g, ' ');
+    const re = /\b(sabs?|sabotages?|poisons?|thefts?)\b\s*:?\s*(none|maxed|\d+\s*\/\s*\d+)/gi;
+    let m;
+    while ((m = re.exec(t))) {
+      const kind = /^sab/i.test(m[1]) ? 'sab' : /^poison/i.test(m[1]) ? 'poison' : 'theft';
+      const v = m[2].replace(/\s+/g, '');
+      if (out[kind] === null) out[kind] = /^none$/i.test(v) ? 'None' : /^maxed$/i.test(v) ? 'MAXED' : v;
+    }
+    return out;
   }
 
   /**
@@ -3960,7 +4079,13 @@
       if (cells.length < 2) return;
 
       const label = cells[0].innerText.trim().toLowerCase();
-      const value = cells[1].innerText.trim();
+      // The game's number only: leave out the Armory % tag (#204) if it is there
+      let value = cells[1].innerText.trim();
+      if (cells[1].querySelector('.kdc-armory-pct')) {
+        const bare = cells[1].cloneNode(true);
+        bare.querySelectorAll('.kdc-armory-pct').forEach(el => el.remove());
+        value = bare.textContent.trim();
+      }
       const rankText = cells[2]?.innerText.trim(); // rank from the 3rd column
 
       // Extract rank number from "#117" or "#1,234" format (handle commas for ranks over 1000)
@@ -5801,19 +5926,37 @@
       var nbtn=document.querySelector('input[type="submit"]')||document.querySelector('input[type="button"]')||document.querySelector('button');
       var bcss=''; if(nbtn){ var bcs=getComputedStyle(nbtn); ['background-color','background-image','color','border-width','border-style','border-color','border-radius','padding','font-family','font-size','font-weight','text-shadow'].forEach(function(pp){ var v=bcs.getPropertyValue(pp); if(v) bcss+=pp+':'+v+';'; }); } // clone a native button's look so presets match the theme exactly
 
-      var st=PK.map(function(p){ var i=pinp(p[0]); return {k:p[0], pct:i?(parseInt(i.value,10)||0):0, locked:false}; });
+      var st=PK.map(function(p){ var i=pinp(p[0]); return {k:p[0], pct:i?Math.max(0,Math.min(100,parseInt(i.value,10)||0)):0, locked:false}; });
       var auto=true, sliders=[], labels=[], lockBtns=[], barEl, statEl, toastEl;
       var sum=function(){ var t=0; st.forEach(function(s){ t+=s.pct; }); return t; };
       var writeForm=function(){ st.forEach(function(s){ var i=pinp(s.k); if(i) i.value=s.pct; }); };
-      var readState=function(){ st.forEach(function(s){ var i=pinp(s.k); s.pct=i?(parseInt(i.value,10)||0):0; }); };
-      var reduceOthers=function(idx,over){ var pool=[]; st.forEach(function(s,j){ if(j!==idx&&!s.locked&&s.pct>0) pool.push(j); }); var ps=0; pool.forEach(function(j){ ps+=st[j].pct; }); if(ps<=0){ st[idx].pct-=over; return; } if(over>=ps){ pool.forEach(function(j){ st[j].pct=0; }); st[idx].pct-=(over-ps); return; } var tk=pool.map(function(j){ return Math.floor(over*st[j].pct/ps); }),al=0; tk.forEach(function(t){ al+=t; }); pool.sort(function(a,b){ return st[b].pct-st[a].pct; }); for(var k=0;k<over-al;k++) tk[k%pool.length]++; pool.forEach(function(j,x){ st[j].pct-=tk[x]; }); };
+      var clampPct=function(v){ v=parseInt(v,10)||0; return Math.max(0,Math.min(100,v)); };
+      var readState=function(){ st.forEach(function(s){ var i=pinp(s.k); s.pct=i?clampPct(i.value):0; }); };
+      // Take `over` points off the other unlocked rows, in proportion to their size (#219).
+      // Each row's share stays paired with its row; no row goes below 0; any remainder the
+      // pool can't absorb comes back off the row being dragged, so the total stays 100.
+      var reduceOthers=function(idx,over){
+        var pool=[]; st.forEach(function(s,j){ if(j!==idx&&!s.locked&&s.pct>0) pool.push({j:j, take:0}); });
+        var ps=0; pool.forEach(function(r){ ps+=st[r.j].pct; });
+        var left=over;
+        if(ps>0){
+          if(over>=ps){ pool.forEach(function(r){ r.take=st[r.j].pct; }); }
+          else { pool.forEach(function(r){ r.take=Math.min(st[r.j].pct, Math.floor(over*st[r.j].pct/ps)); }); }
+          pool.forEach(function(r){ left-=r.take; });
+          pool.sort(function(a,b){ return st[b.j].pct-st[a.j].pct; }); // rounding remainder goes to the biggest rows first
+          var moved=true;
+          while(left>0&&moved){ moved=false; for(var k=0;k<pool.length&&left>0;k++){ var r=pool[k]; if(r.take<st[r.j].pct){ r.take++; left--; moved=true; } } }
+          pool.forEach(function(r){ st[r.j].pct=Math.max(0, st[r.j].pct-r.take); });
+        }
+        if(left>0) st[idx].pct=Math.max(0, st[idx].pct-left);
+      };
       var refresh=function(){
         if(barEl){ barEl.innerHTML=''; st.forEach(function(s){ if(s.pct>0){ var seg=document.createElement('div'); seg.style.cssText='height:100%;width:'+s.pct+'%;background:'+accent+';border-right:1px solid rgba(0,0,0,.4);'; barEl.appendChild(seg); } }); }
         st.forEach(function(s,i){ if(sliders[i]){ sliders[i].value=s.pct; sliders[i].disabled=s.locked; } if(labels[i]) labels[i].textContent=s.pct+'%'; if(lockBtns[i]){ lockBtns[i].textContent=s.locked?'🔒':'🔓'; lockBtns[i].style.opacity=s.locked?'1':'.45'; } });
         if(statEl){ var rem=100-sum(); statEl.textContent=rem===0?'✓ 100%':(rem>0?rem+'% left':(-rem)+'% over'); statEl.style.color=rem===0?'#5fcf7a':(rem>0?'#e6b450':'#e06a6a'); }
       };
       var setPct=function(idx,v){ v=Math.max(0,Math.min(100,Math.round(v))); if(st[idx].locked){ refresh(); return; } var old=st[idx].pct; st[idx].pct=v; if(auto&&v>old){ var over=sum()-100; if(over>0) reduceOthers(idx,over); } writeForm(); refresh(); };
-      var applyAlloc=function(map){ st.forEach(function(s){ s.locked=false; s.pct=map[s.k]||0; }); writeForm(); refresh(); };
+      var applyAlloc=function(map){ st.forEach(function(s){ s.locked=false; s.pct=clampPct(map[s.k]); }); writeForm(); refresh(); };
       var toast=function(m){ if(toastEl){ toastEl.textContent=m; toastEl.style.display='block'; } };
       var SKEY='KoC_PrefPresets';
       var savedGet=function(){ try{ return SafeStorage.get(SKEY, []) || []; }catch(e){ return []; } };
@@ -5865,7 +6008,7 @@
       // Keep the sliders in sync with KoC's native "Clear Percentage Prefills" button — it zeroes
       // the prefs[*] inputs (now hidden behind the sliders), so re-read + refresh after it fires.
       var clrBtn=[].slice.call(form.querySelectorAll('input[type="submit"],input[type="button"],button')).filter(function(b){ return /Clear Percentage Prefills/i.test(b.value||b.textContent||''); })[0];
-      if(clrBtn) clrBtn.addEventListener('click', function(){ setTimeout(function(){ st.forEach(function(s){ var i=pinp(s.k); s.pct=i?(parseInt(i.value,10)||0):0; s.locked=false; }); refresh(); }, 50); });
+      if(clrBtn) clrBtn.addEventListener('click', function(){ setTimeout(function(){ st.forEach(function(s){ var i=pinp(s.k); s.pct=i?clampPct(i.value):0; s.locked=false; }); refresh(); }, 50); });
       refresh();
       debugLog('✅ Native armory prefs slider UI injected (theme accent: '+accent+')');
     }catch(e){ debugLog('⚠️ prefs UI enhance failed — native form left intact:', e); }
@@ -6048,6 +6191,81 @@
     }
     SafeStorage.set('KoC_SpendPrefs', { distribution, raw, timestamp: Date.now() });
     debugLog('📊 Cached armory spend prefs:', distribution);
+  }
+
+  // ==================== ARMORY GOLD % BESIDE RATINGS (#204) ====================
+  // Pages showing someone else's ratings: your gold % beside them would mislead.
+  const OTHER_PLAYER_PAGES = ['stats.php', 'inteldetail.php', 'intelfile.php', 'attack.php'];
+  const ARMORY_GOLD_KEY = 'KoC_ArmoryGoldByStat';
+
+  // Gold put into each stat's weapons: quantity × buy price, held and unheld
+  // alike. Prices from the weapon catalogue. A name it doesn't know is left
+  // out and counted: the printed "Sell value" can be the whole row's total,
+  // so it can't stand in for a unit price.
+  function collectArmoryGoldByStat() {
+    const weapons = collectWeaponsFromArmory();
+    if (!weapons.length) return;
+    const gold = {};
+    RESHUF_CATS.forEach(c => { gold[c] = 0; });
+    let unpriced = 0;
+    for (const w of weapons) {
+      if (!(w.category in gold)) continue;
+      const spec = (RESHUF_CATALOG[w.category] || []).find(s => s.name === w.name);
+      if (!spec) { unpriced++; continue; }
+      gold[w.category] += w.quantity * spec.price;
+    }
+    SafeStorage.set(ARMORY_GOLD_KEY, { gold, unpriced, timestamp: Date.now() });
+    debugLog('📊 Cached armory gold by stat:', gold);
+  }
+
+  function formatGoldShort(n) {
+    if (n >= 1e12) return (n / 1e12).toFixed(2) + 'T';
+    if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B';
+    if (n >= 1e6) return (n / 1e6).toFixed(1) + 'M';
+    return Math.round(n).toLocaleString();
+  }
+
+  // Beside each rating in your Military Effectiveness table, that stat's share
+  // of the gold in your armory. Display only; nothing is sent.
+  function showArmoryPctOnRatings() {
+    if (onPage('armory.php')) collectArmoryGoldByStat(); // freshest read
+
+    const header = document.evaluate(`.//th[contains(., "Military Effectiveness")]`, document, null,
+      XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+    const table = header && header.closest('table');
+    if (!table) return;
+    table.querySelectorAll('.kdc-armory-pct').forEach(el => el.remove());
+
+    const saved = SafeStorage.get(ARMORY_GOLD_KEY, null);
+    const gold = saved && saved.gold;
+    const total = gold ? Object.values(gold).reduce((a, b) => a + (b || 0), 0) : 0;
+    if (!total) {
+      const hint = document.createElement('span');
+      hint.className = 'kdc-armory-pct';
+      hint.textContent = ' · gold % shows after one Armory visit';
+      hint.style.cssText = 'font-weight:normal;font-size:9pt;color:#9fb3c8;';
+      header.appendChild(hint);
+      return;
+    }
+
+    const labelToStat = { strike: 'attack', defense: 'defense', spy: 'spy', sentry: 'sentry', poison: 'poison', antidote: 'antidote', theft: 'theft', vigilance: 'vigilance' };
+    const readOn = saved.timestamp ? new Date(saved.timestamp).toLocaleString() : 'an earlier Armory visit';
+    const missing = saved.unpriced ? ` ${saved.unpriced} weapon type(s) could not be priced and are left out.` : '';
+    table.querySelectorAll('tr').forEach(row => {
+      const cells = row.querySelectorAll('td');
+      if (cells.length < 2) return;
+      const label = cells[0].textContent.trim().toLowerCase();
+      const key = Object.keys(labelToStat).find(k => label.startsWith(k));
+      if (!key) return;
+      const g = gold[labelToStat[key]] || 0;
+      const pct = Math.round(g / total * 1000) / 10; // one decimal at most
+      const tag = document.createElement('span');
+      tag.className = 'kdc-armory-pct';
+      tag.textContent = ` · ${pct}%`;
+      tag.title = `${formatGoldShort(g)} gold of ${formatGoldShort(total)} in your armory is in ${cells[0].textContent.trim()} weapons (${pct}%), at buy price, held and unheld. Read on the Armory, ${readOn}.${missing}`;
+      tag.style.cssText = 'font-size:9pt;color:' + (g > 0 ? '#9fd39f' : '#7d8594') + ';';
+      cells[1].appendChild(tag);
+    });
   }
 
   function collectWeaponsFromArmory() {
@@ -7410,7 +7628,8 @@
 
   // Keys the self-reported competitions (3.0.x and older) kept in
   // localStorage. Nothing writes them any more; they are removed on sight.
-  const LEGACY_COMP_KEY_PREFIXES = ["KoC_CompSettings", "KoC_CompStats", "KoC_CompLastSubmit"];
+  // KoC_CompPanelMinimized went with the big per-competition panels (#213).
+  const LEGACY_COMP_KEY_PREFIXES = ["KoC_CompSettings", "KoC_CompStats", "KoC_CompLastSubmit", "KoC_CompPanelMinimized"];
 
   function clearLegacyCompData() {
     for (const key of Object.keys(localStorage)) {
@@ -7458,23 +7677,72 @@
     return isRealCompEntry(entry) && entry.enabled === true;
   }
 
-  // Names for the competition's scoring_type (the leaderboard's `metric`).
-  // Unknown types still show, title-cased, so a new server metric needs no
-  // script release.
-  const COMP_METRIC_LABELS = {
-    attacks: "⚔️ Attacks",
-    gold: "💰 Gold",
-    precision: "🎯 Precision",
-    ironclad: "🛡️ Ironclad",
-    heavy_hitter: "💥 Heavy Hitter",
-    slayer: "🗡️ Slayer",
-    hostages: "⛓️ Hostage Hunter"
+  // The competition's scoring_type (the leaderboard's `metric`): its name,
+  // what wins, and how a score prints (`display`, as the server's
+  // utils/competition-metrics.js). A competition row may carry the server's
+  // own metric_label / metric_winner / metric_display; those win, so a new
+  // type can be named without a script release. Unknown types still show,
+  // title-cased, as plain numbers.
+  const COMP_METRICS = {
+    attacks: { emoji: "⚔️", label: "Attacks", winner: "Most attacks completed" },
+    gold: { emoji: "💰", label: "Gold", winner: "Most gold stolen" },
+    precision: { emoji: "🎯", label: "Precision", winner: "Best success rate", display: "percent" },
+    ironclad: { emoji: "🛡️", label: "Ironclad", winner: "Fewest troops lost per successful attack", display: "ratio" },
+    heavy_hitter: { emoji: "💥", label: "Heavy Hitter", winner: "Biggest single hit (damage)" },
+    slayer: { emoji: "🗡️", label: "Slayer", winner: "Most enemy troops killed" },
+    hostages: { emoji: "⛓️", label: "Hostage Hunter", winner: "Most hostages taken" },
+    all_rounder: { emoji: "🏅", label: "All-rounder", winner: "Most points across 7 events", display: "points" },
+    // #209
+    gold_per_attempt: { emoji: "💎", label: "Gold per attempt", winner: "Most gold per attempt (every attempt counts, misses too)" },
+    gold_per_attempt_improved: { emoji: "📈", label: "Most improved", winner: "Biggest rise on your own gold per attempt from before the start", display: "improvement" },
+    // #210
+    biggest_hit: { emoji: "💥", label: "Biggest hit", winner: "Most gold stolen in one successful attack" },
+    biggest_hit_improved: { emoji: "🚀", label: "Beat your record", winner: "Biggest rise on your own best hit from before the start", display: "improvement" }
   };
 
-  function compMetricLabel(metric) {
+  function compMetricInfo(metric, competition) {
     const key = String(metric || "attacks");
-    if (COMP_METRIC_LABELS[key]) return COMP_METRIC_LABELS[key];
-    return key.replace(/_/g, " ").replace(/\b\w/g, c => c.toUpperCase());
+    const known = COMP_METRICS[key] || {
+      emoji: "🏆",
+      label: key.replace(/_/g, " ").replace(/\b\w/g, c => c.toUpperCase())
+    };
+    return {
+      emoji: known.emoji,
+      label: competition?.metric_label || known.label,
+      winner: competition?.metric_winner || known.winner || "",
+      display: competition?.metric_display || known.display || "count"
+    };
+  }
+
+  function compMetricLabel(metric, competition) {
+    const m = compMetricInfo(metric, competition);
+    return `${m.emoji} ${m.label}`;
+  }
+
+  // Short number: 1.23B, 412M, 12.5K.
+  function compShortNum(n) {
+    const num = Number(n) || 0;
+    const abs = Math.abs(num);
+    if (abs >= 1e12) return (num / 1e12).toFixed(2) + 'T';
+    if (abs >= 1e9) return (num / 1e9).toFixed(2) + 'B';
+    if (abs >= 1e6) return (num / 1e6).toFixed(abs >= 1e8 ? 0 : 1) + 'M';
+    if (abs >= 1e3) return (num / 1e3).toFixed(1) + 'K';
+    return num.toLocaleString(undefined, { maximumFractionDigits: 2 });
+  }
+
+  // A score as the metric means it: "+60%" for an improvement (#209), "71%"
+  // for a rate, "12.5 pts", or a short number.
+  function formatCompScore(metric, score, competition) {
+    if (score === null || score === undefined || score === '') return '—';
+    const num = Number(score);
+    if (!Number.isFinite(num)) return String(score);
+    const display = compMetricInfo(metric, competition).display;
+    const r1 = Math.round(num * 10) / 10;
+    if (display === "improvement") return `${num > 0 ? "+" : ""}${r1}%`;
+    if (display === "percent") return `${r1}%`;
+    if (display === "points") return `${(Math.round(num * 100) / 100).toLocaleString()} pts`;
+    if (display === "ratio") return r1.toLocaleString();
+    return compShortNum(num);
   }
 
   // Active competitions
@@ -7697,18 +7965,13 @@
       // server's `score` under the metric's name.
       const metric = competition.scoring_type || leaderboard[0]?.metric;
       const showAttacks = leaderboard.some(e => e.attacks_completed !== undefined && e.attacks_completed !== null);
-      const formatScore = (s) => {
-        if (s === null || s === undefined || s === '') return '—';
-        const num = Number(s);
-        if (!Number.isFinite(num)) return escapeHtml(String(s));
-        return Number.isInteger(num) ? formatNum(num) : num.toLocaleString(undefined, { maximumFractionDigits: 2 });
-      };
+      const formatScore = (s) => escapeHtml(formatCompScore(metric, s, competition));
       tableHTML = `
         <thead>
           <tr style="background:#222; color:#6f6;">
             <th style="padding:8px; border:1px solid #444;">Rank</th>
             <th style="padding:8px; border:1px solid #444;">Player</th>
-            <th style="padding:8px; border:1px solid #444;">${escapeHtml(compMetricLabel(metric))}</th>
+            <th style="padding:8px; border:1px solid #444;">${escapeHtml(compMetricLabel(metric, competition))}</th>
             ${showAttacks ? '<th style="padding:8px; border:1px solid #444;">⚔️ Attacks</th>' : ''}
           </tr>
         </thead>
@@ -7789,222 +8052,245 @@
     document.body.appendChild(overlay);
   }
 
-  // UI panel creation
-  function addCompetitionPanel(competition, insertAfter) {
-    if (!competition) return null;
+  // ---- The slim competition line on the Command Centre (#213) ----
+  //
+  // One line under the Information row, collapsed by default:
+  //   🏆 3 competitions · All-rounder #4 · Biggest hit #2 · 1 not joined ▸
+  // Clicking it opens a compact list with small Join / Leave / Standings links
+  // (no page reload) and an ⓘ per competition for the explanation. While an
+  // open competition is neither joined nor dismissed, the line is gold.
+  // Open/closed and the dismissed competitions are remembered here only.
+  const COMP_LINE_OPEN_KEY = "KoC_CompLineOpen";
+  const COMP_DISMISSED_KEY = "KoC_CompDismissed";
 
-    // Joined only after the member presses Join (opt-in, #158).
-    const isEnabled = isJoinedComp(competition);
+  function compDismissedIds() {
+    const ids = SafeStorage.get(COMP_DISMISSED_KEY, []);
+    return Array.isArray(ids) ? ids.map(String) : [];
+  }
 
-    // Check if panel is minimized (per-competition)
-    const minimizeKey = `KoC_CompPanelMinimized_${competition.id}`;
-    const isMinimized = localStorage.getItem(minimizeKey) === "true";
+  function setCompDismissed(id, dismissed) {
+    const open = new Set(activeCompetitions.map(c => String(c.id)));
+    // Keep only competitions that are still listed, so the list never grows.
+    const ids = compDismissedIds().filter(x => open.has(x) && x !== String(id));
+    if (dismissed) ids.push(String(id));
+    SafeStorage.set(COMP_DISMISSED_KEY, ids);
+  }
 
-    const panel = document.createElement("tr");
+  function compTiming(competition) {
+    const now = Date.now();
+    const start = new Date(competition.start_date).getTime();
+    const end = new Date(competition.end_date).getTime();
+    const span = (ms) => {
+      const h = Math.max(1, Math.ceil(ms / 3600000));
+      return h >= 48 ? `${Math.round(h / 24)}d` : `${h}h`;
+    };
+    if (Number.isFinite(start) && now < start) return { state: "upcoming", text: `starts in ${span(start - now)}` };
+    if (Number.isFinite(end) && now > end) return { state: "ended", text: "ended" };
+    return { state: "live", text: Number.isFinite(end) ? `ends in ${span(end - now)}` : "live" };
+  }
+
+  // An open competition the member has neither joined nor dismissed.
+  function isCompNew(competition) {
+    return !isJoinedComp(competition)
+      && compTiming(competition).state !== "ended"
+      && !compDismissedIds().includes(String(competition.id));
+  }
+
+  // The member's place in one competition, e.g. "#4", "+12.5%", "joined".
+  function compMyStanding(competition) {
+    const entry = myCompEntries.get(competition.id);
+    if (!isJoinedComp(competition)) return null;
+    if (entry.rank) return `#${entry.rank}`;
+    if (entry.qualified === false) return "not ranked yet";
+    return "joined";
+  }
+
+  // Extra line for the "beat your own" types: the member's figure from
+  // before the start (#209 base_gold_per_attempt, #210 best_hit_before).
+  function compBaselineText(competition) {
+    const entry = myCompEntries.get(competition.id);
+    if (!isRealCompEntry(entry)) return "";
+    const metric = competition.scoring_type;
+    if (metric === "gold_per_attempt_improved") {
+      return entry.base_gold_per_attempt == null
+        ? "Before the start: no baseline yet."
+        : `Before the start: ${compShortNum(entry.base_gold_per_attempt)} gold per attempt.`;
+    }
+    if (metric === "biggest_hit_improved") {
+      return entry.best_hit_before == null
+        ? "Your record: none yet."
+        : `Your record: ${compShortNum(entry.best_hit_before)}. Beat it.`;
+    }
+    return "";
+  }
+
+  const COMP_LINK_STYLE = "color:#6cf; cursor:pointer; text-decoration:underline; margin-left:8px; white-space:nowrap;";
+
+  function compLineSummary() {
+    const n = activeCompetitions.length;
+    const parts = [`🏆 ${n} competition${n === 1 ? "" : "s"}`];
+    for (const comp of activeCompetitions) {
+      const standing = compMyStanding(comp);
+      if (standing) parts.push(`${compMetricInfo(comp.scoring_type, comp).label} ${standing}`);
+    }
+    const notJoined = activeCompetitions.filter(c => !isJoinedComp(c) && compTiming(c).state !== "ended").length;
+    if (notJoined) parts.push(`${notJoined} not joined`);
+    return parts.join(" · ");
+  }
+
+  function compRowHtml(comp) {
+    const id = escapeHtml(String(comp.id));
+    const joined = isJoinedComp(comp);
+    const timing = compTiming(comp);
+    const info = compMetricInfo(comp.scoring_type, comp);
+    const entry = myCompEntries.get(comp.id);
+    const isNew = isCompNew(comp);
+    const standing = compMyStanding(comp);
+    const score = joined && entry.score !== undefined && entry.score !== null
+      ? ` · ${escapeHtml(formatCompScore(comp.scoring_type, entry.score, comp))}` : "";
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const fmt = (d) => new Date(d).toLocaleString('en-US', { timeZone: tz, dateStyle: 'medium', timeStyle: 'short' });
+    const baseline = compBaselineText(comp);
+
+    const links = [];
+    if (joined) links.push(`<span class="comp-act" data-act="leave" data-comp-id="${id}" style="${COMP_LINK_STYLE} color:#f88;">Leave</span>`);
+    else if (timing.state !== "ended") links.push(`<span class="comp-act" data-act="join" data-comp-id="${id}" style="${COMP_LINK_STYLE} color:#6f6;">Join</span>`);
+    links.push(`<span class="comp-act" data-act="standings" data-comp-id="${id}" style="${COMP_LINK_STYLE}">Standings</span>`);
+    if (comp.is_team_competition && joined && !entry.team_name) {
+      links.push(`<span class="comp-act" data-act="team" data-comp-id="${id}" style="${COMP_LINK_STYLE} color:#f90;">Pick team</span>`);
+    }
+    if (isNew) links.push(`<span class="comp-act" data-act="dismiss" data-comp-id="${id}" style="${COMP_LINK_STYLE} color:#999;" title="Stop the line turning gold for this one">Dismiss</span>`);
+    links.push(`<span class="comp-act" data-act="info" data-comp-id="${id}" style="${COMP_LINK_STYLE} text-decoration:none;" title="What is this?">ⓘ</span>`);
+
+    return `
+      <div class="comp-row" data-comp-id="${id}" style="padding:3px 0; border-top:1px solid #333;">
+        <div style="display:flex; flex-wrap:wrap; align-items:baseline; gap:2px;">
+          <span style="color:${isNew ? "gold" : "#ddd"};">${info.emoji} ${escapeHtml(comp.name || info.label)}</span>
+          <span style="color:#888; margin-left:6px;">${escapeHtml(info.label)} · ${escapeHtml(timing.text)}${standing ? ` · <span style="color:#fff;">${escapeHtml(standing)}</span>` : ""}${score}</span>
+          <span style="margin-left:auto;">${links.join("")}</span>
+        </div>
+        <div class="comp-info" data-comp-id="${id}" style="display:none; color:#aaa; padding:3px 0 2px 18px; line-height:1.4;">
+          ${info.winner ? `Winner: ${escapeHtml(info.winner)}.<br>` : ""}
+          ${escapeHtml(fmt(comp.start_date))} → ${escapeHtml(fmt(comp.end_date))} (${escapeHtml(tz)})<br>
+          ${comp.description ? `${escapeHtml(comp.description)}<br>` : ""}
+          ${baseline ? `${escapeHtml(baseline)}<br>` : ""}
+          ${entry?.team_name ? `👥 Team: ${escapeHtml(entry.team_name)}<br>` : ""}
+          📜 Scored by the server from the official alliance logs; nothing is read from your pages.
+          ${joined ? "You are on the standings, scored from the start." : "Join to put your name on the standings; you are scored from the start even if you join late."}
+          <br>🙋 Know someone without the script who wants in? Ask Blackheart or Tobi to add them.
+        </div>
+        <div class="comp-msg" data-comp-id="${id}" style="display:none; color:#f90; padding-left:18px;"></div>
+      </div>`;
+  }
+
+  function renderCompLine(cell) {
+    const open = SafeStorage.get(COMP_LINE_OPEN_KEY, false) === true;
+    const anyNew = activeCompetitions.some(isCompNew);
+    // Gold while a competition waits for Join or Dismiss.
+    cell.style.background = anyNew ? "#3a3000" : "#1a1a1a";
+    cell.style.borderTop = anyNew ? "1px solid gold" : "1px solid #444";
+    cell.innerHTML = `
+      <div class="comp-line-toggle" role="button" tabindex="0" title="${open ? "Hide" : "Show"} competitions"
+           style="cursor:pointer; color:${anyNew ? "gold" : "#ccc"}; font-size:11px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">
+        ${escapeHtml(compLineSummary())} ${open ? "▾" : "▸"}
+      </div>
+      ${open ? `<div class="comp-list" style="font-size:10px; margin-top:3px;">${activeCompetitions.map(compRowHtml).join("")}</div>` : ""}
+    `;
+  }
+
+  function addCompetitionLine() {
+    if (activeCompetitions.length === 0) return null;
+    document.getElementById("dc-comp-line")?.remove();
+
+    const infoRow = document.querySelector("a[href='info.php']")?.closest("tr");
+    if (!infoRow) return null;
+
+    const row = document.createElement("tr");
+    row.id = "dc-comp-line";
     const cell = document.createElement("td");
     cell.colSpan = 2;
-    cell.style.padding = "10px";
-    cell.style.background = "#1a1a1a";
-    cell.style.borderTop = "2px solid gold";
+    // common.css styles every td directly, so the cell is styled inline.
+    Object.assign(cell.style, { padding: "3px 6px", color: "#ccc", fontSize: "11px" });
+    row.appendChild(cell);
+    infoRow.parentNode.insertBefore(row, infoRow.nextSibling);
+    renderCompLine(cell);
 
-    if (isMinimized) {
-      // Minimized view - just show expand button
-      cell.innerHTML = `
-        <div style="display:flex; align-items:center; gap:8px;">
-          <span style="color:gold; font-size:12px;">🏆 ${escapeHtml(competition.name)}</span>
-          <button class="comp-expand-btn" data-comp-id="${escapeHtml(competition.id)}" style="margin-left:auto; padding:4px 12px; cursor:pointer; background:#2196F3; color:white; border:none; border-radius:4px; font-size:11px;">
-            ▼ Show Panel
-          </button>
-        </div>
-      `;
-
-      panel.appendChild(cell);
-      insertAfter.parentNode.insertBefore(panel, insertAfter.nextSibling);
-
-      const expandBtn = cell.querySelector(".comp-expand-btn");
-      expandBtn?.addEventListener("click", () => {
-        localStorage.setItem(minimizeKey, "false");
-        location.reload();
-      });
-      return panel;
-    }
-
-    // Full panel view
-    // Use UTC timestamps for accurate comparison across timezones
-    const nowUTC = Date.now(); // UTC timestamp
-    const startDate = new Date(competition.start_date);
-    const endDate = new Date(competition.end_date);
-    const startUTC = startDate.getTime(); // UTC timestamp
-    const endUTC = endDate.getTime(); // UTC timestamp
-
-    const hasStarted = nowUTC >= startUTC;
-    const hasEnded = nowUTC > endUTC;
-
-    // Get user's timezone for display
-    const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-
-    let statusText = "";
-    if (!hasStarted) {
-      const hoursUntilStart = Math.ceil((startUTC - nowUTC) / (1000 * 60 * 60));
-      statusText = `⏳ Starts in ${hoursUntilStart} hours (${startDate.toLocaleString('en-US', { timeZone })})`;
-    } else if (hasEnded) {
-      statusText = `🏁 Competition Ended (${endDate.toLocaleString('en-US', { timeZone })})`;
-    } else {
-      const hoursUntilEnd = Math.ceil((endUTC - nowUTC) / (1000 * 60 * 60));
-      statusText = `🔴 LIVE - Ends in ${hoursUntilEnd} hours (${endDate.toLocaleString('en-US', { timeZone })})`;
-    }
-
-    const myEntry = myCompEntries.get(competition.id);
-    const attacksDisplay = `
-      <div style="font-size:10px; color:#999;">
-        📜 Scored by the server from the official alliance logs. Nothing is read from your pages.
-        ${isEnabled
-          ? 'You are on the standings, scored from the competition start.'
-          : 'Joining puts your name on the standings; you are scored from the start even if you join late.'}
-        <div style="margin-top:4px; color:#bbb;">🙋 Know someone without the script who wants in? Ask Blackheart or Tobi to add them.</div>
-      </div>
-    `;
-
-    // Team info display
-    let teamDisplay = '';
-    if (competition.is_team_competition && myEntry) {
-      if (myEntry.team_name) {
-        teamDisplay = `
-          <div style="margin-top:8px; padding:6px; background:#2a2a2a; border-radius:4px;">
-            <div style="font-size:10px; color:#6cf;">
-              👥 Team: <strong>${escapeHtml(myEntry.team_name)}</strong>
-            </div>
-          </div>
-        `;
-      } else {
-        teamDisplay = `
-          <div style="margin-top:8px; padding:6px; background:#2a2a2a; border-radius:4px;">
-            <div style="font-size:10px; color:#f90; margin-bottom:4px;">
-              ⚠️ No team selected
-            </div>
-            <button class="comp-select-team-btn" data-comp-id="${escapeHtml(competition.id)}" style="padding:4px 8px; cursor:pointer; background:#2196F3; color:white; border:none; border-radius:4px; font-size:10px;">
-              Select Team
-            </button>
-          </div>
-        `;
+    cell.addEventListener("keydown", (e) => {
+      if ((e.key === "Enter" || e.key === " ") && e.target.closest(".comp-line-toggle")) {
+        e.preventDefault();
+        e.target.click();
       }
-    }
-
-    // Scoring type display
-    const scoringType = compMetricLabel(competition.scoring_type);
-    const scoringDisplay = `
-      <div style="font-size:9px; color:#999; margin-top:4px;">
-        Winner by: ${escapeHtml(scoringType)}
-      </div>
-    `;
-
-    cell.innerHTML = `
-      <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:8px;">
-        <div style="color:gold; font-weight:bold;">
-          🏆 ${escapeHtml(competition.name)}
-        </div>
-        <button class="comp-minimize-btn" data-comp-id="${escapeHtml(competition.id)}" style="padding:2px 8px; cursor:pointer; background:#555; color:white; border:none; border-radius:3px; font-size:10px;">
-          ▲ Hide
-        </button>
-      </div>
-      <div style="color:#999; font-size:11px; margin-bottom:8px;">
-        ${statusText}
-        ${scoringDisplay}
-      </div>
-      <div style="display:flex; gap:8px; margin-bottom:8px;">
-        <button class="comp-join-btn" data-comp-id="${escapeHtml(competition.id)}" ${hasEnded && !isEnabled ? 'disabled' : ''} style="flex:1; padding:6px; cursor:${hasEnded && !isEnabled ? 'default' : 'pointer'}; background:${isEnabled ? '#f44336' : (hasEnded ? '#555' : '#4CAF50')}; color:white; border:none; border-radius:4px;">
-          ${isEnabled ? '🚪 Leave' : (hasEnded ? 'Ended' : '✅ Join')}
-        </button>
-        <button class="comp-leaderboard-btn" data-comp-id="${escapeHtml(competition.id)}" style="flex:1; padding:6px; cursor:pointer; background:#2196F3; color:white; border:none; border-radius:4px;">
-          📊 Leaderboard
-        </button>
-      </div>
-      ${attacksDisplay}
-      ${teamDisplay}
-    `;
-
-    panel.appendChild(cell);
-    insertAfter.parentNode.insertBefore(panel, insertAfter.nextSibling);
-
-    // Add event listeners
-    const minimizeBtn = cell.querySelector(".comp-minimize-btn");
-    minimizeBtn?.addEventListener("click", () => {
-      localStorage.setItem(minimizeKey, "true");
-      location.reload();
     });
 
-    // Join / Leave: the member's press is the only thing sent for a
-    // competition (besides a team choice).
-    const joinBtn = cell.querySelector(".comp-join-btn");
-    joinBtn?.addEventListener("click", async () => {
-      const join = !isEnabled;
-      if (!join && !confirm(`Leave ${competition.name}? Your name comes off the standings. You can join again until it ends.`)) return;
-      joinBtn.disabled = true;
-      const r = await setCompJoined(competition, join);
-      if (!r.ok) {
-        alert(r.message);
-        joinBtn.disabled = false;
+    cell.addEventListener("click", async (e) => {
+      if (e.target.closest(".comp-line-toggle")) {
+        SafeStorage.set(COMP_LINE_OPEN_KEY, !(SafeStorage.get(COMP_LINE_OPEN_KEY, false) === true));
+        renderCompLine(cell);
         return;
       }
-      location.reload();
-    });
+      const act = e.target.closest(".comp-act");
+      if (!act || act.dataset.busy) return;
+      const comp = activeCompetitions.find(c => String(c.id) === act.dataset.compId);
+      if (!comp) return;
+      const msg = cell.querySelector(`.comp-msg[data-comp-id="${CSS.escape(act.dataset.compId)}"]`);
+      const say = (text) => { if (msg) { msg.textContent = text; msg.style.display = text ? "block" : "none"; } };
 
-    const leaderboardBtn = cell.querySelector(".comp-leaderboard-btn");
-    leaderboardBtn?.addEventListener("click", async () => {
-      // Read only: the standings are shown as the server has them (#84 —
-      // opening the leaderboard no longer submits anything).
-      await showCompLeaderboard(competition);
-    });
-
-    const selectTeamBtn = cell.querySelector(".comp-select-team-btn");
-    selectTeamBtn?.addEventListener("click", async () => {
-      const teams = await getAvailableCompTeams(competition.id);
-      if (!teams || teams.length === 0) {
-        alert("No teams available for this competition");
-        return;
-      }
-
-      // Show team selection dialog
-      const teamOptions = teams.map((team, idx) =>
-        `${idx + 1}. ${team.name} (${team.member_count || 0} members)`
-      ).join('\n');
-
-      const selection = prompt(
-        `Select a team for ${competition.name}:\n\n${teamOptions}\n\nEnter team number:`,
-        "1"
-      );
-
-      if (selection) {
-        const teamIdx = parseInt(selection) - 1;
-        if (teamIdx >= 0 && teamIdx < teams.length) {
-          const success = await joinCompTeam(competition.id, teams[teamIdx].id);
-          if (success) {
-            alert(`Successfully joined ${teams[teamIdx].name}!`);
-            location.reload();
-          } else {
-            alert("Failed to join team. Please try again.");
+      switch (act.dataset.act) {
+        case "info": {
+          const box = cell.querySelector(`.comp-info[data-comp-id="${CSS.escape(act.dataset.compId)}"]`);
+          if (box) box.style.display = box.style.display === "none" ? "block" : "none";
+          return;
+        }
+        case "dismiss":
+          setCompDismissed(comp.id, true);
+          renderCompLine(cell);
+          return;
+        case "standings":
+          // Read only: the standings as the server has them (#84).
+          await showCompLeaderboard(comp);
+          return;
+        case "join":
+        case "leave": {
+          const join = act.dataset.act === "join";
+          if (!join && !confirm(`Leave ${comp.name}? Your name comes off the standings. You can join again until it ends.`)) return;
+          act.dataset.busy = "1";
+          act.style.opacity = "0.5";
+          act.textContent = join ? "Joining…" : "Leaving…";
+          // The member's press is the only thing sent for a competition
+          // (besides a team choice).
+          const r = await setCompJoined(comp, join);
+          if (!r.ok) {
+            renderCompLine(cell);
+            const again = cell.querySelector(`.comp-msg[data-comp-id="${CSS.escape(String(comp.id))}"]`);
+            if (again) { again.textContent = r.message; again.style.display = "block"; }
+            return;
           }
+          if (join) setCompDismissed(comp.id, false);
+          renderCompLine(cell);
+          return;
+        }
+        case "team": {
+          const teams = await getAvailableCompTeams(comp.id);
+          if (!Array.isArray(teams) || teams.length === 0) {
+            say("No teams to pick from for this competition.");
+            return;
+          }
+          const teamOptions = teams.map((team, idx) => `${idx + 1}. ${team.name} (${team.member_count || 0} members)`).join('\n');
+          const selection = prompt(`Pick a team for ${comp.name}:\n\n${teamOptions}\n\nTeam number:`, "1");
+          if (!selection) return;
+          const teamIdx = parseInt(selection, 10) - 1;
+          if (!(teamIdx >= 0 && teamIdx < teams.length)) return;
+          if (await joinCompTeam(comp.id, teams[teamIdx].id)) {
+            renderCompLine(cell);
+          } else {
+            say("Could not join that team. Try again.");
+          }
+          return;
         }
       }
     });
 
-    return panel;
-  }
-
-  function addAllCompetitionPanels() {
-    if (activeCompetitions.length === 0) return;
-
-    const infoRow = document.querySelector("a[href='info.php']")?.closest("tr");
-    if (!infoRow) return;
-
-    // Insert panels one by one, each after the previous
-    let insertAfter = infoRow;
-    for (const comp of activeCompetitions) {
-      const panel = addCompetitionPanel(comp, insertAfter);
-      if (panel) {
-        insertAfter = panel;
-      }
-    }
+    return row;
   }
 
   // ==================== RECON DATA COLLECTOR ====================
@@ -9633,6 +9919,61 @@
       '</th></tr></tbody>';
     anchor.parentNode.insertBefore(box, anchor);
     fundsStartTicking();
+  }
+
+  // ==================== SPY COUNT BUTTONS (attack.php) ====================
+  // Replaces the game's "+1 -1 +5 -5 +10 -10" buttons beside "Number of Spies
+  // to send" with "−1 +1 · 1 · 49 · 50" (#190; what the alliance actually
+  // sends). Same job as the game's buttons: they only fill the number box. The
+  // member still presses Sabotage Now — nothing is submitted or clicked.
+  //
+  // Every numspies box gets its own set, wired to the box in its own cell. The
+  // game's AddSpies()/DeductSpies() always edit getElementsByName('numspies')[0],
+  // so on a page that also shows the Revenge Sabotage form the game's buttons
+  // there move the regular sab box instead.
+  const SPY_QUICK_SETS = [1, 49, 50];
+
+  function initSpyCountButtons() {
+    const boxes = document.querySelectorAll('input[name="numspies"]');
+    boxes.forEach((box) => {
+      const cell = box.closest('td') || box.parentElement;
+      if (!cell || cell.querySelector('.tdc-spy-btns')) return;
+
+      const num = (v, d) => { const n = parseInt(v, 10); return Number.isFinite(n) ? n : d; };
+      const lo = Math.max(0, num(box.getAttribute('min'), 0));
+      const hi = num(box.getAttribute('max'), 50);
+      const set = (v) => {
+        box.value = String(Math.min(hi, Math.max(lo, v)));
+        box.dispatchEvent(new Event('input', { bubbles: true }));
+        box.dispatchEvent(new Event('change', { bubbles: true }));
+      };
+
+      // Hide (not remove) only the game's own spy buttons in this cell.
+      cell.querySelectorAll('input[type="button"]').forEach((b) => {
+        if (/\b(Add|Deduct)Spies\s*\(/.test(b.getAttribute('onclick') || '')) b.style.display = 'none';
+      });
+
+      const wrap = document.createElement('span');
+      wrap.className = 'tdc-spy-btns';
+      const add = (label, title, fn) => {
+        const b = document.createElement('input');
+        b.type = 'button';          // never a submit: the Sab Tracker only hears submits
+        b.value = label;
+        b.title = title;
+        b.style.marginLeft = '3px';
+        b.addEventListener('click', (e) => { e.preventDefault(); fn(); });
+        wrap.appendChild(b);
+      };
+      add('-1', 'One spy fewer', () => set(num(box.value, lo) - 1));
+      add('+1', 'One spy more', () => set(num(box.value, lo) + 1));
+      for (const n of SPY_QUICK_SETS) {
+        if (n > hi) continue;
+        add(String(n), `Send ${n} ${n === 1 ? 'spy' : 'spies'}`, () => set(n));
+      }
+      cell.appendChild(document.createTextNode(' '));
+      cell.appendChild(wrap);
+    });
+    if (boxes.length) debugLog(`🕵️ Spy count buttons on ${boxes.length} form(s)`);
   }
 
   // ==================== SABOTAGE TRACKER (attack.php) ====================
@@ -12090,7 +12431,8 @@
   //
   // Switches live in localStorage[FEATURES_KEY]: {featureId: false} for a
   // display feature that is off, {'sync:id': false} for a share that is off,
-  // and 'net:send' / 'net:read' for the two hard switches.
+  // and 'net:send' / 'net:read' for the two hard switches. A feature marked
+  // defaultOff is the other way round: off until stored as {featureId: true}.
 
   // Every entry only changes what you see. What a feature reads from or sends
   // to the Sweet Revenge server is switched separately (SYNCS, NETWORK GATE).
@@ -12129,6 +12471,12 @@
       desc: 'On attack pages: sab and revenge-sab attempts left on the target in the rolling 24h window, a countdown until your next slot opens, damage left before the target is maxed, and colour-coded ages on "You last sabbed" timestamps. Quietly records sab missions you fire by hand, takes each one\'s exact time from the sab report you land on, and reads the target\'s Intelligence file for exact times. A press the game refuses (\'maximum sabotage attempts\', or a maxed target) is not counted as an attempt. An attempt it never saw counts from the moment you opened the page, so that countdown reads "≤" (at the latest) — late rather than early; the page\'s "First sab" time is a first successful sab and the page never says whose, so nothing is timed from it.',
       note: 'Your log of sab attempts stays in your own browser. The target\'s two cap numbers are sent only while the "Sabotage caps" share is on.'
     },
+    {
+      id: 'armory-pct-ratings', group: 'Everywhere', defaultOff: true,
+      name: 'Armory gold % beside ratings',
+      desc: 'Off until you switch it on. Beside each rating in your Military Effectiveness table (Command Centre, Armory, and any other page of yours that shows it), the share of the gold in your armory that sits in that stat\'s weapons, e.g. "25%". Hover it for the gold amounts. Your own ratings only: other players\' stats pages and recon reports are left alone.',
+      note: 'Worked out from your weapons at buy price (held and unheld) each time you open the Armory, and kept on this device. Nothing is sent. Until your first Armory visit the table says so instead.'
+    },
 
     // — Command Centre —
     {
@@ -12140,7 +12488,7 @@
     {
       id: 'slaying-comp', group: 'Command Centre',
       name: 'Slaying competitions',
-      desc: 'Competition panels on the Command Centre with Join / Leave and leaderboards. Competitions are scored by the server from the official alliance logs; nothing is read from your game pages. Joining is what puts your name on the standings, and you are scored from the start even if you join late.',
+      desc: 'One slim competition line on the Command Centre (click it for Join / Leave and standings). Competitions are scored by the server from the official alliance logs; nothing is read from your game pages. Joining is what puts your name on the standings, and you are scored from the start even if you join late.',
       note: 'Nothing is sent on its own. Join and Leave need the "Competitions" share on. The panels and leaderboards need Read from the server.'
     },
 
@@ -12187,6 +12535,12 @@
       name: 'Attack page range warnings',
       desc: 'On attack pages, under each mission\'s "can … up to …" line: whether the target is actually in reach — their sentry (sab), antidote (poison), vigilance (theft) and defensive action (attack) as last recorded in the alliance roster, against the limit the game prints for you — with how old that reading is. ✅ in range, ⚠ borderline (close to your limit and not freshly read), ⛔ out of range (the mission will fail; the game lets it fire anyway), ❔ no reading yet (recon first). Also adds a theft-cap line to the Theft box: how much of the target\'s daily theft cap is left, or THEFT MAXED.',
       note: 'Reads the target\'s last known ratings from the alliance roster; the read sends only the target\'s id, and needs Read from the server. If the roster cannot be reached only the theft-cap line is shown (it uses the page\'s own numbers). It never blocks or changes the game\'s forms or buttons.'
+    },
+    {
+      id: 'spy-count-buttons', group: 'Attack & Intel',
+      name: 'Spy count buttons',
+      desc: 'On attack pages, replaces the game\'s "+1 −1 +5 −5 +10 −10" buttons beside "Number of Spies to send" with −1, +1 and quick-set 1, 49 and 50, on the Sabotage form and on the Revenge Sabotage form. Each button changes the box in its own form (the game\'s buttons always change the first box on the page).',
+      note: 'Like the game\'s buttons, they only fill in the number. You still press Sabotage Now yourself. Switch this off to get the game\'s own buttons back.'
     },
     {
       id: 'attack-log-enhancer', group: 'Attack & Intel',
@@ -12244,8 +12598,11 @@
     return (flags && typeof flags === 'object') ? flags : {};
   }
 
+  const DEFAULT_OFF_FEATURES = new Set(FEATURES.filter(f => f.defaultOff).map(f => f.id));
+
   function featureEnabled(id) {
-    return getFeatureFlags()[id] !== false;
+    const v = getFeatureFlags()[id];
+    return DEFAULT_OFF_FEATURES.has(id) ? v === true : v !== false;
   }
 
   // A step's owner is a feature id, 'sync:<SYNCS id>' (runs while that share
@@ -12258,10 +12615,11 @@
 
   function setFeatureFlag(id, enabled) {
     const flags = getFeatureFlags();
-    if (enabled) {
+    // Store only what differs from the feature's default.
+    if (enabled === !DEFAULT_OFF_FEATURES.has(id)) {
       delete flags[id];
     } else {
-      flags[id] = false;
+      flags[id] = enabled;
     }
     SafeStorage.set(FEATURES_KEY, flags);
   }
@@ -12557,11 +12915,11 @@
     }
   }
 
-  // Competition panels on the Command Centre. Nothing is read from the page
+  // The slim competition line on the Command Centre (#213). Nothing is read from the page
   // and nothing is sent from here (#165).
   async function showCompetitionPanels() {
     if (activeCompetitions.length === 0) return;
-    await safeExecute('addAllCompetitionPanels', () => addAllCompetitionPanels());
+    await safeExecute('addCompetitionLine', () => addCompetitionLine());
   }
 
   // ==================== ALT WATCH BADGES ====================
@@ -12798,15 +13156,17 @@
     { f: 'alt-watch-badges', label: 'showAltWatchOnBattlefield', when: () => onPage("battlefield.php"), run: () => showAltWatchOnBattlefield() },
     // One War List visit refreshes sentry + AAT for the whole list at once.
     // readOnly: the only step allowed to run on the War List (see runFeatures)
-    // — it reads the page and never touches it. Deliberately not run on
-    // warlistv4.php: its columns differ and this reader would send nulls.
-    { f: 'sync:war-list', label: 'collectFromWarList', readOnly: true, when: () => onPage("warlist.php"), run: () => collectFromWarList() },
+    // — it reads the page and never touches it. warlist.php and Era 24's
+    // warlistv4.php (any warlistv<N>.php): parseWarListPage maps columns by
+    // header, and a column v4 doesn't have arrives as null, which the server skips.
+    { f: 'sync:war-list', label: 'collectFromWarList', readOnly: true, when: () => /\/warlist(v\d+)?\.php/i.test(location.pathname), run: () => collectFromWarList() },
     // The game's own list of who is on vacation, and since exactly when.
     // loggedOut: the one step that also runs without a session (see runFeatures).
     { f: 'sync:inactives', label: 'collectFromInactives', loggedOut: true, when: () => onPage("inactives.php"), run: () => collectFromInactives() },
     { f: 'sync:battlefield', label: 'battlefieldObserver', when: () => onPage("battlefield.php"), run: () => startBattlefieldObserver() },
     { f: 'sync:attack-pages', label: 'collectTIVFromAttackPage', when: () => onPage("attack.php"), run: () => collectTIVFromAttackPage() },
     { f: 'sab-tracker', label: 'initSabTracker', when: () => onPage("attack.php"), run: () => initSabTracker() },
+    { f: 'spy-count-buttons', label: 'initSpyCountButtons', when: () => onPage("attack.php"), run: () => initSpyCountButtons() },
     { f: 'sync:sab-caps', label: 'sendSabCaps', when: () => onPage("attack.php"), run: () => sendSabCaps() },
     // (sendTargetCheck runs first on attack.php — see the top of this list.)
     // Last on attack.php: the range rows wait on the roster for the target's ratings
@@ -12853,7 +13213,9 @@
     { f: 'upgrade-timers', label: 'collectExpPerTurn', when: () => onPage("upgrades.php"), run: () => collectExpPerTurn() },
     // Feeds the gold/pt Paired check and the "before an upgrade" flag (armory)
     { f: ['rank-up-costs', 'gpp-panel', 'stat-reshuffler', 'armory-sliders', 'attack-alternative'], label: 'collectSkillLevels', when: () => onPage("upgrades.php"), run: () => collectSkillLevels() },
-    { f: 'upgrade-timers', label: 'addUpgradeReadyRows', when: () => onPage("upgrades.php"), run: () => addUpgradeReadyRows() }
+    { f: 'upgrade-timers', label: 'addUpgradeReadyRows', when: () => onPage("upgrades.php"), run: () => addUpgradeReadyRows() },
+    // Last, so every step above reads the ratings as the game drew them
+    { f: 'armory-pct-ratings', label: 'showArmoryPctOnRatings', when: () => !OTHER_PLAYER_PAGES.some(onPage), run: () => showArmoryPctOnRatings() }
   ];
 
   async function runFeatures() {
