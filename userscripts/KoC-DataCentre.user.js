@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KoC Data Centre
 // @namespace    trevo88423
-// @version      3.4.6
+// @version      3.4.7
 // @description  Sweet Revenge alliance tool for Kings of Chaos. Adds display panels and calculators to game pages, and can share the stats you see with the Sweet Revenge roster. Every feature and every data share can be switched off from ⚙ Data Centre in the sidebar.
 // @author       Blackheart
 // @match        https://www.kingsofchaos.com/*
@@ -61,7 +61,7 @@
   // ==================== VERSION CHECK ====================
   // Check if this script version is allowed to run
   const SCRIPT_NAME = 'koc-data-centre';
-  const SCRIPT_VERSION = '3.4.6'; // Must match @version above
+  const SCRIPT_VERSION = '3.4.7'; // Must match @version above
   const API_URL = "https://koc-roster-api-production.up.railway.app";   // the Sweet Revenge server
   // What the API said about the public release: { latestVersion, updateUrl,
   // isLatest }, or null when it could not say. The sidebar box and the ⚙ panel
@@ -221,6 +221,7 @@
   // A request that is not allowed is never made: netFetch returns null.
   // The switches live in the ⚙ Data Centre panel.
 
+  const GOLD_UPGRADES_KEY = "xpTool_goldUpgrades";   // #250: Goal picker list, from upgrades.php
   const FEATURES_KEY = "KoC_DataCentre_Features";   // one map for every switch in the ⚙ panel
   const NET_DEFAULT_SEND = true;                     // "Send data" when the member has never set it
   const NET_DEFAULT_READ = true;                     // "Read" when the member has never set it
@@ -2578,6 +2579,7 @@
         <tr><td align="center" style="color:black;">🎯 Goal <span id="xp-goal">—</span> <span id="xp-goal-edit" title="Goal settings — the gold you are working towards (an XP upgrade, say) and the hit size you plan on" style="cursor:pointer;">✏️</span></td></tr>
         <tr id="xp-goal-detail" style="display:none;"><td align="center" style="color:black; font-size:11px; line-height:1.3; padding:0 2px;"></td></tr>
         <tr id="xp-goal-settings" style="display:none;"><td style="color:black; font-size:11px; text-align:left;">
+          <div id="xp-goal-picks" style="margin-bottom:4px;"></div>
           <label style="display:block;">Goal <input id="xp-goal-in" type="text" placeholder="e.g. 1.2b" style="width:70px; font-size:11px;"></label>
           <label style="display:block; margin-top:3px;" title="The gold you expect each hit to bring in. Leave blank to use your Avg Gold/Atk.">Hit for <input id="xp-goal-hit-in" type="text" placeholder="avg" style="width:62px; font-size:11px;"></label>
           <label style="display:block; margin-top:3px;"><input id="xp-goal-onhand-in" type="checkbox"> Count gold, Safe &amp; Vault</label>
@@ -2704,7 +2706,14 @@
           goalEl.innerText = "— set one";
           goalDetailRow.style.display = "none";
         } else {
-          goalEl.innerText = formatGold(g.goal);
+          const goalLabel = SafeStorage.get("xpTool_goalLabel", "");
+          goalEl.textContent = formatGold(g.goal);
+          if (goalLabel) {
+            const tag = document.createElement("span");
+            tag.style.cssText = "font-size:9px; color:#333;";
+            tag.textContent = ` (${goalLabel})`;
+            goalEl.appendChild(tag);
+          }
           goalEl.title = g.onHand > 0
             ? `Held ${formatGold(g.onHand)} = gold ${formatGold(held.gold)} + Safe ${formatGold(held.safe)} + Vault ${formatGold(held.vault)}`
             : "";
@@ -2908,6 +2917,41 @@
       const goalIn = document.getElementById("xp-goal-in");
       const hitIn = document.getElementById("xp-goal-hit-in");
       const onHandIn = document.getElementById("xp-goal-onhand-in");
+      // #250: the gold upgrades still to buy, as seen on the last Upgrades
+      // visit — one tap sets the goal to one of them.
+      let picked = null;
+      const renderGoalPicks = () => {
+        const box = document.getElementById("xp-goal-picks");
+        if (!box) return;
+        box.textContent = "";
+        const cache = SafeStorage.get(GOLD_UPGRADES_KEY, null);
+        const note = (text) => {
+          const d = document.createElement("div");
+          d.style.cssText = "color:#555; font-size:10px; line-height:1.3;";
+          d.textContent = text;
+          box.appendChild(d);
+        };
+        if (!cache || !Array.isArray(cache.items)) { note("Open Upgrades once to list your gold upgrades."); return; }
+        if (!cache.items.length) { note("No gold upgrades left to buy."); return; }
+        note("Pick an upgrade:");
+        [...cache.items].sort((a, b) => a.cost - b.cost).forEach((u) => {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.style.cssText = "font-size:10px; margin:1px; padding:1px 3px; cursor:pointer;";
+          const label = goldUpgradeLabel(u);
+          b.textContent = `${label} · ${formatGold(u.cost)}`;
+          b.title = `${u.name}: ${u.next || "next level"} for ${u.cost.toLocaleString()} gold`;
+          b.addEventListener("click", (e) => {
+            e.preventDefault();
+            picked = { cost: u.cost, label };
+            goalIn.value = formatGold(u.cost);
+            saveGoal();
+          });
+          box.appendChild(b);
+        });
+        const ageH = (Date.now() - (cache.seenAt || 0)) / 3600000;
+        if (ageH >= 24) note(`Costs seen ${Math.floor(ageH / 24)}d ago — open Upgrades to refresh.`);
+      };
       const readAmount = (el, label) => {
         const t = el.value.trim();
         if (t === "") return 0;
@@ -2923,6 +2967,8 @@
           goalIn.value = goal ? formatGold(goal) : "";
           hitIn.value = hitFor ? formatGold(hitFor) : "";
           onHandIn.checked = SafeStorage.get("xpTool_goalCountOnHand", true);
+          picked = goal && SafeStorage.get("xpTool_goalLabel", "") ? { cost: goal, label: SafeStorage.get("xpTool_goalLabel", "") } : null;
+          renderGoalPicks();
           goalSettings.style.display = "";
           goalIn.focus();
         } else {
@@ -2933,6 +2979,9 @@
         const goal = readAmount(goalIn, "Goal");
         const hitFor = readAmount(hitIn, "Hit for");
         if (goal === null || hitFor === null) return;
+        // The upgrade's name stays only while the amount is still its cost:
+        // typing a different amount makes it a plain goal again.
+        SafeStorage.set("xpTool_goalLabel", picked && goal === picked.cost ? picked.label : "");
         SafeStorage.set("xpTool_goldGoal", goal);
         SafeStorage.set("xpTool_goalHitFor", hitFor);
         SafeStorage.set("xpTool_goalCountOnHand", onHandIn.checked);
@@ -2947,6 +2996,7 @@
         e.preventDefault();
         SafeStorage.set("xpTool_goldGoal", 0);
         SafeStorage.set("xpTool_goalHitFor", 0);
+        SafeStorage.set("xpTool_goalLabel", "");
         goalSettings.style.display = "none";
         updateXPBox();
       });
@@ -9622,6 +9672,51 @@
    *   3) Gold Needed on top of Safe                                → max(0, cost - Safe)
    * Maxed upgrades have no Gold button and are skipped.
    */
+  /**
+   * #250: remember the gold upgrades still to buy, for the sidebar Goal picker.
+   * Each upgrade is a table whose header names it, whose "Upgrade to …" sub-
+   * header names the next level, and whose button reads "<cost> Gold". A maxed
+   * upgrade has no Gold button, so it drops out on its own. Read-only: nothing
+   * is pressed and nothing is sent.
+   */
+  function collectGoldUpgrades() {
+    const SECTIONS = [
+      ['Siege', /^siege$/i], ['Fortification', /^fortification$/i],
+      ['Covert', /covert skill/i], ['Sentry', /sentry skill/i],
+      ['Poison', /poison skill/i], ['Antidote', /antidote skill/i],
+      ['Theft', /theft skill/i], ['Vigilance', /vigilance skill/i],
+      ['Experience', /increase experience/i]
+    ];
+    const items = [];
+    let sectionsSeen = 0;
+    for (const table of document.querySelectorAll('table')) {
+      const first = table.rows && table.rows[0];
+      const head = first && first.cells.length === 1 && first.cells[0].tagName === 'TH' ? first.cells[0].textContent.trim() : '';
+      const sec = head && SECTIONS.find(([, re]) => re.test(head));
+      if (!sec) continue;
+      sectionsSeen++;
+      const btn = [...table.querySelectorAll('input[type="submit"]')].find((b) => /[\d,]+\s*Gold\s*$/i.test(b.value));
+      if (!btn) continue;
+      const cost = parseInt(btn.value.match(/([\d,]+)\s*Gold/i)[1].replace(/,/g, ''), 10);
+      if (!(cost > 0)) continue;
+      const sub = [...table.querySelectorAll('th')].map((th) => th.textContent.replace(/\s+/g, ' ').trim()).find((t) => /^upgrade to /i.test(t));
+      const next = sub ? sub.replace(/^upgrade to\s*/i, '').replace(/\s*\([^)]*\)\s*$/, '').trim() : null;
+      const lvl = (btn.closest('tr') && btn.closest('tr').cells[0] ? btn.closest('tr').cells[0].textContent : '').match(/Level\s+(\d+)/i);
+      items.push({ key: sec[0].toLowerCase(), name: sec[0], next: next || null, level: lvl ? parseInt(lvl[1], 10) + 1 : null, cost });
+    }
+    if (!sectionsSeen) return;   // not the upgrade list (an error page, say): keep the last one
+    SafeStorage.set(GOLD_UPGRADES_KEY, { seenAt: Date.now(), items });
+    debugLog('🎯 Gold upgrades cached for the Goal picker', items);
+  }
+
+  /** "Siege L13", or "XP 2/min" for the Experience upgrade, which has no levels. */
+  function goldUpgradeLabel(u) {
+    if (u.level) return `${u.name} L${u.level}`;
+    const perMin = u.key === 'experience' && u.next && u.next.match(/(\d+)\s*EXP Per Min/i);
+    if (perMin) return `XP ${perMin[1]}/min`;
+    return u.next ? `${u.name} ${u.next}` : u.name;
+  }
+
   function addUpgradeReadyRows() {
     const ROW_CLASS = 'koc-upgrade-ready-row';
     if (document.querySelector('.' + ROW_CLASS)) return; // prevent duplicates
@@ -13214,6 +13309,7 @@
     // Feeds the gold/pt Paired check and the "before an upgrade" flag (armory)
     { f: ['rank-up-costs', 'gpp-panel', 'stat-reshuffler', 'armory-sliders', 'attack-alternative'], label: 'collectSkillLevels', when: () => onPage("upgrades.php"), run: () => collectSkillLevels() },
     { f: 'upgrade-timers', label: 'addUpgradeReadyRows', when: () => onPage("upgrades.php"), run: () => addUpgradeReadyRows() },
+    { f: 'sidebar-calculator', label: 'collectGoldUpgrades', when: () => onPage("upgrades.php"), run: () => collectGoldUpgrades() },
     // Last, so every step above reads the ratings as the game drew them
     { f: 'armory-pct-ratings', label: 'showArmoryPctOnRatings', when: () => !OTHER_PLAYER_PAGES.some(onPage), run: () => showArmoryPctOnRatings() }
   ];
