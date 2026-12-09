@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KoC Data Centre
 // @namespace    trevo88423
-// @version      3.4.7
+// @version      3.4.10
 // @description  Sweet Revenge alliance tool for Kings of Chaos. Adds display panels and calculators to game pages, and can share the stats you see with the Sweet Revenge roster. Every feature and every data share can be switched off from ⚙ Data Centre in the sidebar.
 // @author       Blackheart
 // @match        https://www.kingsofchaos.com/*
@@ -61,7 +61,7 @@
   // ==================== VERSION CHECK ====================
   // Check if this script version is allowed to run
   const SCRIPT_NAME = 'koc-data-centre';
-  const SCRIPT_VERSION = '3.4.7'; // Must match @version above
+  const SCRIPT_VERSION = '3.4.10'; // Must match @version above
   const API_URL = "https://koc-roster-api-production.up.railway.app";   // the Sweet Revenge server
   // What the API said about the public release: { latestVersion, updateUrl,
   // isLatest }, or null when it could not say. The sidebar box and the ⚙ panel
@@ -71,98 +71,158 @@
   let scriptUpdate = null;
   const SCRIPT_UPDATE_URL = 'https://raw.githubusercontent.com/Trevo88423/koc-userscripts/main/userscripts/KoC-DataCentre.user.js';
 
-  async function checkScriptVersion() {
+  // The check must not hold the page up (#257). It used to be awaited on every
+  // page load — about half a second before any feature drew, with no time
+  // limit. Now the last answer for this version is remembered:
+  //   - "allowed" and under 15 minutes old: no request at all;
+  //   - "allowed" but older, or never asked: features start at once and the
+  //     check runs in the background;
+  //   - "blocked": the check is awaited before anything else, as it always was.
+  // A background check that comes back "blocked" shows the overlay and is
+  // remembered, so the next page load stops before any feature. A check that
+  // fails or takes over 8 seconds lets the script run (fail-open, as before).
+  // Plain localStorage here: SafeStorage is declared further down.
+  const VERSION_CHECK_KEY = "KoC_DC_VersionCheck";
+  const VERSION_CHECK_TTL_MS = 15 * 60 * 1000;
+  const VERSION_CHECK_TIMEOUT_MS = 8000;
+
+  // The remembered answer, only if it was given for this very version.
+  function readVersionVerdict() {
     try {
-      const response = await netFetch('login', `${API_URL}/script-version/check/${SCRIPT_NAME}/${SCRIPT_VERSION}`);
-      const data = await response.json();
-
-      if (!data.allowed) {
-        // On a read-only page the overlay itself would break the game's rule,
-        // so a blocked version just stops without drawing anything.
-        if (READ_ONLY_PAGE) {
-          console.error(`[${SCRIPT_NAME}] Version ${SCRIPT_VERSION} is blocked. Please update.`);
-          throw new Error('Script version blocked');
-        }
-
-        // Version is blocked - show error and stop script
-        const errorDiv = document.createElement('div');
-        errorDiv.style.cssText = `
-          position: fixed;
-          top: 20px;
-          left: 50%;
-          transform: translateX(-50%);
-          background: #d32f2f;
-          color: white;
-          padding: 20px;
-          border-radius: 8px;
-          box-shadow: 0 4px 6px rgba(0,0,0,0.3);
-          z-index: 99999;
-          max-width: 500px;
-          font-family: Arial, sans-serif;
-        `;
-
-        errorDiv.innerHTML = `
-          <h3 style="margin: 0 0 10px 0;">⚠️ Script Version Outdated</h3>
-          <p style="margin: 0 0 10px 0;">${escapeHtml(data.message)}</p>
-          <p style="margin: 0 0 10px 0;">
-            <strong>Your version:</strong> ${escapeHtml(data.currentVersion)}<br>
-            <strong>Minimum required:</strong> ${escapeHtml(data.minVersion)}<br>
-            <strong>Latest version:</strong> ${escapeHtml(data.latestVersion)}
-          </p>
-          <a href="${escapeHtml(data.updateUrl)}" target="_blank" rel="noopener" style="
-            display: inline-block;
-            background: white;
-            color: #d32f2f;
-            padding: 10px 20px;
-            text-decoration: none;
-            border-radius: 4px;
-            font-weight: bold;
-          ">Update Now</a>
-        `;
-
-        document.body.appendChild(errorDiv);
-
-        // Stop script execution
-        console.error(`[${SCRIPT_NAME}] Version ${SCRIPT_VERSION} is blocked. Please update.`);
-        throw new Error('Script version blocked');
-      }
-
-      // Show a non-blocking "update available" warning ONLY when the server
-      // actually reports a newer version. When version checking is disabled for a
-      // script, the server returns {allowed:true, "Version checking disabled"} with
-      // no isLatest/latestVersion fields — guarding on latestVersion here prevents a
-      // spurious "A newer version (undefined) is available" log in that case.
-      if (data.latestVersion) {
-        scriptUpdate = {
-          latestVersion: String(data.latestVersion),
-          updateUrl: data.updateUrl || SCRIPT_UPDATE_URL,
-          isLatest: data.isLatest !== false
-        };
-      }
-      if (data.isLatest === false && data.latestVersion) {
-        console.warn(`[${SCRIPT_NAME}] A newer version (${data.latestVersion}) is available. Current: ${SCRIPT_VERSION}`);
-        console.warn(`Update at: ${data.updateUrl}`);
-      }
-
-    } catch (error) {
-      // If version check fails, allow script to continue (fail-open)
-      if (error.message !== 'Script version blocked') {
-        console.warn(`[${SCRIPT_NAME}] Version check failed:`, error.message);
-      } else {
-        // Re-throw blocking error to stop script
-        throw error;
-      }
+      const v = JSON.parse(localStorage.getItem(VERSION_CHECK_KEY) || "null");
+      return v && v.v === SCRIPT_VERSION && typeof v.at === "number" ? v : null;
+    } catch (e) {
+      return null;
     }
   }
 
-  // Run version check before continuing
-  await checkScriptVersion();
+  function saveVersionVerdict(data) {
+    try {
+      localStorage.setItem(VERSION_CHECK_KEY, JSON.stringify({
+        v: SCRIPT_VERSION,
+        at: Date.now(),
+        allowed: data.allowed !== false,
+        message: data.message,
+        currentVersion: data.currentVersion,
+        minVersion: data.minVersion,
+        latestVersion: data.latestVersion,
+        updateUrl: data.updateUrl,
+        isLatest: data.isLatest
+      }));
+    } catch (e) { /* storage full or off: ask again next page */ }
+  }
+
+  function versionVerdictIsFresh(v, now = Date.now()) {
+    const age = now - v.at;
+    return age >= 0 && age < VERSION_CHECK_TTL_MS;   // a clock set back never counts as fresh
+  }
+
+  // What an "allowed" answer says about the public release.
+  function applyVersionVerdict(data) {
+    // When version checking is disabled for a script, the server returns
+    // {allowed:true, "Version checking disabled"} and may leave out
+    // latestVersion — guarding on it prevents an "undefined" update link.
+    if (data.latestVersion) {
+      scriptUpdate = {
+        latestVersion: String(data.latestVersion),
+        updateUrl: data.updateUrl || SCRIPT_UPDATE_URL,
+        isLatest: data.isLatest !== false
+      };
+    }
+  }
+
+  function showVersionBlocked(data) {
+    console.error(`[${SCRIPT_NAME}] Version ${SCRIPT_VERSION} is blocked. Please update.`);
+    // On a read-only page the overlay itself would break the game's rule,
+    // so a blocked version just stops without drawing anything.
+    if (READ_ONLY_PAGE || document.getElementById('koc-dc-version-blocked')) return;
+    const errorDiv = document.createElement('div');
+    errorDiv.style.cssText = `
+      position: fixed;
+      top: 20px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: #d32f2f;
+      color: white;
+      padding: 20px;
+      border-radius: 8px;
+      box-shadow: 0 4px 6px rgba(0,0,0,0.3);
+      z-index: 99999;
+      max-width: 500px;
+      font-family: Arial, sans-serif;
+    `;
+
+    errorDiv.innerHTML = `
+      <h3 style="margin: 0 0 10px 0;">⚠️ Script Version Outdated</h3>
+      <p style="margin: 0 0 10px 0;">${escapeHtml(data.message)}</p>
+      <p style="margin: 0 0 10px 0;">
+        <strong>Your version:</strong> ${escapeHtml(data.currentVersion)}<br>
+        <strong>Minimum required:</strong> ${escapeHtml(data.minVersion)}<br>
+        <strong>Latest version:</strong> ${escapeHtml(data.latestVersion)}
+      </p>
+      <a href="${escapeHtml(data.updateUrl)}" target="_blank" rel="noopener" style="
+        display: inline-block;
+        background: white;
+        color: #d32f2f;
+        padding: 10px 20px;
+        text-decoration: none;
+        border-radius: 4px;
+        font-weight: bold;
+      ">Update Now</a>
+    `;
+    errorDiv.id = 'koc-dc-version-blocked';
+    document.body.appendChild(errorDiv);
+  }
+
+  // Ask the server. Resolves its answer (remembered for next time), or null
+  // when it could not be reached in time.
+  async function checkScriptVersion() {
+    const ctl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = ctl ? setTimeout(() => ctl.abort(), VERSION_CHECK_TIMEOUT_MS) : null;
+    try {
+      const response = await netFetch('login', `${API_URL}/script-version/check/${SCRIPT_NAME}/${SCRIPT_VERSION}`,
+        ctl ? { signal: ctl.signal } : undefined);
+      const data = await response.json();
+      saveVersionVerdict(data);
+      if (data.allowed !== false && data.isLatest === false && data.latestVersion) {
+        console.warn(`[${SCRIPT_NAME}] A newer version (${data.latestVersion}) is available. Current: ${SCRIPT_VERSION}`);
+        console.warn(`Update at: ${data.updateUrl}`);
+      }
+      return data;
+    } catch (error) {
+      console.warn(`[${SCRIPT_NAME}] Version check failed:`, error && error.name === 'AbortError' ? 'no answer in 8 seconds' : error && error.message);
+      return null;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  const rememberedVerdict = readVersionVerdict();
+  if (rememberedVerdict && rememberedVerdict.allowed === false) {
+    // Blocked last time: nothing runs until the server says otherwise.
+    const answer = await checkScriptVersion();
+    if (answer && answer.allowed === false) {
+      showVersionBlocked(answer);
+      return;
+    }
+    if (answer) applyVersionVerdict(answer);
+  } else {
+    if (rememberedVerdict) applyVersionVerdict(rememberedVerdict);
+    if (!rememberedVerdict || !versionVerdictIsFresh(rememberedVerdict)) {
+      // In the background: the features below do not wait for it.
+      checkScriptVersion().then((answer) => {
+        if (!answer) return;
+        if (answer.allowed === false) showVersionBlocked(answer);
+        else applyVersionVerdict(answer);
+      });
+    }
+  }
 
   // ==================== CONSTANTS ====================
 
   // LocalStorage Keys
-  const TOKEN_KEY = "KoC_SRAUTH";               // the old login's token in localStorage: read once, then deleted
-  const LEGACY_ID_KEY = "KoC_SRLegacyLogin";     // { id, name } of the old login, no token; used only by the old login
+  // Left in localStorage by the old login (switched off 7 Dec 2026): deleted at start-up, never read.
+  const OLD_LOGIN_KEYS = ["KoC_SRAUTH", "KoC_SRLegacyLogin"];
   // Login
   const DEVICE_DB = "KoC_SR_DEVICE";             // IndexedDB: this browser's key
   const SESSION_KEY = "KoC_SRSESSION";           // sessionStorage: the current token, this tab only
@@ -1298,18 +1358,15 @@
 
   // ==================== AUTH MANAGER ====================
   //
-  // Two logins live here:
-  //   "device": the browser holds an approved key and trades a signature for
-  //             a 15 minute token. This is the login that proves ownership.
-  //   "legacy": the old POST /auth/koc {id, name}. Kept ONLY so nobody loses
-  //             the script while their browser waits for approval, or before
-  //             they have pressed Login.
+  // One login: the browser holds an approved key and trades a signature for
+  // a 15 minute token. Until an admin has approved the key there is no token
+  // and the script's features do not start.
   // The token is kept in memory and sessionStorage, never in localStorage.
   // Open tabs pass it to each other over a BroadcastChannel, so a new tab
   // does not have to ask the server for its own.
   //
   // auth.state.code is what the Command Center box shows:
-  //   signed_out | legacy | pending | code_expired | active | mismatch |
+  //   signed_out | pending | code_expired | active | mismatch |
   //   suspended | revoked | gone | not_allowed | outdated | offline
   class AuthManager {
     constructor() {
@@ -1404,9 +1461,7 @@
     // Does this token belong to the login this browser has right now?
     fits(s, rec) {
       if (!s || !s.token || !(s.expiry > Date.now())) return false;
-      if (s.kind === "device") return !!rec && rec.status === "active" && rec.deviceId === s.deviceId;
-      const legacy = SafeStorage.get(LEGACY_ID_KEY, null);
-      return s.kind === "legacy" && !!legacy && String(legacy.id) === String(s.id) && (!rec || rec.status === "pending");
+      return s.kind === "device" && !!rec && rec.status === "active" && rec.deviceId === s.deviceId;
     }
 
     openChannel() {
@@ -1418,7 +1473,7 @@
           if (m.t === "ask") {
             if (this.authData && this.authData.expiry > Date.now()) this.post({ t: "token", session: this.authData });
           } else if (m.t === "token" && m.session) {
-            if (m.session.kind === "device" || !this.lastHeard || this.lastHeard.kind !== "device") this.lastHeard = m.session;
+            if (m.session.kind === "device") this.lastHeard = m.session;
             if (this.askWaiter) this.askWaiter(m.session);
             // An open tab moves on to the newer token of the same login.
             const mine = this.authData;
@@ -1447,7 +1502,7 @@
     }
 
     // Ask the other open tabs for a token that `accept` takes; waits 150 ms
-    // at most. (A tab still on the old login may answer first.)
+    // at most. (A tab for another login may answer first.)
     askOtherTabs(accept) {
       if (!this.channel) return Promise.resolve(null);
       return new Promise((resolve) => {
@@ -1473,15 +1528,9 @@
 
     // ---- start-up ----
 
-    // The old login keeps its token in localStorage "KoC_SRAUTH". Remember
-    // only who it was for, and delete it.
-    migrateOldLogin() {
-      const old = SafeStorage.get(TOKEN_KEY, null);
-      if (old === null) return;
-      if (old && old.id && old.name && /^\d+$/.test(String(old.id)) && !SafeStorage.get(LEGACY_ID_KEY, null)) {
-        SafeStorage.set(LEGACY_ID_KEY, { id: String(old.id), name: String(old.name) });
-      }
-      SafeStorage.remove(TOKEN_KEY);
+    // Delete what the old login left in localStorage.
+    clearOldLogin() {
+      OLD_LOGIN_KEYS.forEach((key) => SafeStorage.remove(key));
     }
 
     setState(state) {
@@ -1494,11 +1543,10 @@
       try { await SrDeviceStore.save(rec); } catch (err) { console.warn("⚠️ Could not save this browser's login record:", err); }
     }
 
-    // Forget this browser's key and both logins.
+    // Forget this browser's key and its login.
     async forgetDevice() {
       this.device = null;
       try { await SrDeviceStore.clear(); } catch (err) { /* nothing stored */ }
-      SafeStorage.remove(LEGACY_ID_KEY);
       this.dropSession(true);
     }
 
@@ -1531,7 +1579,7 @@
     }
 
     async runInit({ force = false, checkNow = false } = {}) {
-      this.migrateOldLogin();
+      this.clearOldLogin();
       let rec = null;
       try { rec = await SrDeviceStore.load(); } catch (err) { debugLog("Device store unavailable:", err); }
       this.device = rec;
@@ -1539,18 +1587,8 @@
 
       // Stats-ID check, Command Center only (the one page that names you).
       const page = srOnCommandCentre() ? findOwnIdentityOnPage() : null;
-      let legacy = SafeStorage.get(LEGACY_ID_KEY, null);
       if (page && rec && String(rec.playerId) !== String(page.id)) {
         return this.handleMismatch(rec, page);
-      }
-      if (page && legacy && String(legacy.id) !== String(page.id)) {
-        // The old login was for another account: never reuse it for this one.
-        SafeStorage.remove(LEGACY_ID_KEY);
-        this.dropSession(true);
-        legacy = null;
-      } else if (page && legacy && legacy.name !== page.name) {
-        legacy = { id: String(page.id), name: page.name };   // renamed in the game
-        SafeStorage.set(LEGACY_ID_KEY, legacy);
       }
 
       if (rec && rec.status === "active") {
@@ -1575,25 +1613,6 @@
         rec = this.device;
       } else if (rec) {
         this.state = { code: rec.status === "suspended" ? "suspended" : rec.codeExpired ? "code_expired" : "pending" };
-      }
-
-      // The old login: only with no browser record yet, or while it waits.
-      legacy = SafeStorage.get(LEGACY_ID_KEY, null);
-      if (legacy && (!rec || rec.status === "pending")) {
-        let session = force ? null : await this.findSharedSession(rec);
-        if (!session) {
-          session = await this.locked(async () => {
-            if (!force && this.fits(this.lastHeard, rec)) return this.lastHeard;
-            const made = await this.legacyLogin(legacy);
-            if (made) this.post({ t: "token", session: made });
-            return made;
-          });
-        }
-        if (session) {
-          this.adopt(session, false);
-          if (!rec) this.state = { code: "legacy" };
-          return true;
-        }
       }
 
       this.token = null;
@@ -1670,7 +1689,6 @@
     // Stop, tell the server once, explain.
     async handleMismatch(rec, page) {
       this.dropSession(true);
-      SafeStorage.remove(LEGACY_ID_KEY);
       const told = rec.mismatch && rec.mismatch.told && String(rec.mismatch.pageId) === String(page.id);
       if (!told) {
         let settled = false;
@@ -1685,42 +1703,6 @@
       }
       this.state = { code: "mismatch", deviceName: rec.playerName, pageName: page.name, pageId: String(page.id) };
       return false;
-    }
-
-    // POST /auth/koc (the old login). Returns a session, or null. Forgets the
-    // saved identity only when the server rejected it: a network blip, a
-    // restart or a rate limit is no reason to make somebody log in again.
-    async legacyLogin(identity) {
-      try {
-        const token = await this.requestToken(identity.id, identity.name);
-        if (!token) return null;
-        return this.makeSession(token, identity.id, identity.name, "legacy", null);
-      } catch (err) {
-        console.warn("⚠️ Old login failed:", err);
-        if ([400, 401, 403, 404].includes(err.status)) SafeStorage.remove(LEGACY_ID_KEY);
-        return null;
-      }
-    }
-
-    // POST /auth/koc and return the token. Throws an Error with .status on a
-    // non-2xx response. Used only by the old login.
-    async requestToken(id, name) {
-      const resp = await netFetch('login', `${API_URL}/auth/koc`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Script-Name": SCRIPT_NAME,
-          "X-Script-Version": SCRIPT_VERSION
-        },
-        body: JSON.stringify({ id, name })
-      });
-      if (!resp.ok) {
-        const err = new Error("Auth failed " + resp.status);
-        err.status = resp.status;
-        throw err;
-      }
-      const data = await resp.json();
-      return data.token || data.accessToken;
     }
 
     // ---- tokens for API calls ----
@@ -1756,8 +1738,8 @@
     // ---- the Login and Log out buttons ----
 
     // Login, pressed in the Command Center box. Makes this browser's key,
-    // asks the server for a code, and leaves the old login running until an
-    // admin has approved the code.
+    // and asks the server for a code. Nothing runs until an admin has
+    // approved the code.
     async login() {
       if (this.busy) return;
       this.busy = true;
@@ -1808,9 +1790,6 @@
           };
           await this.saveDevice(rec);
         }
-
-        // The old login keeps the script working until the device is approved.
-        SafeStorage.set(LEGACY_ID_KEY, { id: String(page.id), name: page.name });
 
         const wasRunning = !!this.token;
         if (enrolled && rec.status === "active") {
@@ -1987,7 +1966,6 @@
     const who = (auth.authData && auth.authData.name) || (auth.device && auth.device.playerName) || "";
     switch (s.code) {
       case "active": return `Logged in as ${who}.`;
-      case "legacy": return `Logged in as ${who} with the old login. This browser is not registered yet.`;
       case "pending": return `Waiting for an admin to approve this browser for ${who}.`;
       case "code_expired": return "The login code ran out before it was approved.";
       case "mismatch": return "Stopped: this browser is registered to another account.";
@@ -2081,7 +2059,7 @@
       line("This box logs you in once an admin has approved it. You only do this once for each browser.");
       line("⚠ Only send a code that this box showed you. Never send a code that somebody else gave you.", warn);
       if (rec.codeExpiresAt) line(`The code runs out ${new Date(rec.codeExpiresAt).toLocaleString()}.`, small);
-      if (auth.token) line("The script keeps working with the old login while you wait.", small);
+      line("The script's features start once this browser is approved.", small);
       const checked = rec.lastCheckAt ? `Last checked ${new Date(rec.lastCheckAt).toLocaleTimeString()}: still waiting.` : "Not checked yet.";
       line(checked, small).id = "sr-login-checked";
       add(srBtn("Check now", () => auth.renew({ checkNow: true })));
@@ -2099,24 +2077,21 @@
       line("⚠ Userscript is outdated. Please update.", "font-weight:bold;" + warn);
       line("Update KoC Data Centre from your userscript manager, then reload this page.", small);
     } else {
-      // signed_out, legacy, code_expired, revoked, gone, not_allowed, offline
+      // signed_out, code_expired, revoked, gone, not_allowed, offline
       line("🔐 Sweet Revenge script login", "font-weight:bold;");
-      if (s.code === "legacy") {
-        line(`Logged in as ${(auth.authData && auth.authData.name) || who} with the old login, which is being switched off.`);
-        line("Press Login to register this browser. You will get a code to send in an in-game message; the script keeps working while you wait.");
-      } else if (s.code === "code_expired") {
+      if (s.code === "code_expired") {
         line("That code ran out before it was approved. Press Login for a new one.");
       } else if (s.code === "revoked") {
         line("This browser was signed out, from another of your browsers or by an admin. Press Login to register it again.");
       } else if (s.code === "gone") {
         line("That login request is no longer waiting: it was not approved, or it ran out. Press Login to ask again.");
       } else if (s.code === "not_allowed") {
-        line("This account is not approved to use the scripts with the new login. Ask an admin.");
-        if (auth.token) line("The old login keeps working for now.", small);
+        line("This account is not approved to use the scripts. Ask an admin.");
       } else if (s.code === "offline") {
         line("Could not reach the Sweet Revenge server. Reload the page to try again.");
       } else {
         line(who ? `${who}: not logged in.` : "Not logged in.");
+        line("Press Login to register this browser. You will get a code to send in an in-game message, and an admin approves it.", small);
       }
       if (notice) { line(notice, warn); notice = null; }
       if (s.code !== "offline" || !rec) {
@@ -2124,7 +2099,6 @@
         else line("Could not read your Stats ID and name from this page.", warn);
         line(SR_LOGIN_SENDS, small + "margin-top:4px;");
       }
-      if (s.code === "legacy") add(srBtn("Log out", () => srConfirmLogout()));
     }
     if (notice) line(notice, warn);
 
@@ -4792,6 +4766,9 @@
     const infoRow = document.querySelector("a[href='info.php']")?.closest("tr");
     if (!infoRow) return;
 
+    // #274: the recon list is asked for at the same moment, not after the players list.
+    const reconListAsked = Promise.resolve(auth.apiCall('read', `player-recons?alliance=${encodeURIComponent("Sweet Revenge")}`)).catch(() => null);
+
     // The alliance's players, only the fields the panel shows. Without an
     // answer (Read switched off, logged out, server down) the members this
     // device has seen are used.
@@ -4904,7 +4881,7 @@
     // Returns rows in the shape expected by makeRBTable: { id, rank, name, value, rawValue }
     async function getReconTracking() {
       // 1) The alliance-wide list (the server sorts it: most remaining first, done last)
-      const list = await auth.apiCall('read', `player-recons?alliance=${encodeURIComponent("Sweet Revenge")}`);
+      const list = await reconListAsked;
       if (Array.isArray(list)) {
         return list.map((p, i) => ({
           id: p.id,
@@ -5111,7 +5088,10 @@
     cell.appendChild(header);
     cell.appendChild(tablesContainer);
 
-    infoRow.parentNode.insertBefore(container, infoRow.nextSibling);
+    // Under the competition line when that is already on the page (#274: it
+    // can be drawn first now), so the order never depends on which came first.
+    const above = document.getElementById("dc-comp-line") || infoRow;
+    above.parentNode.insertBefore(container, above.nextSibling);
   }
 
   // ==================== RANK-UP COST DISPLAY ====================
@@ -7799,35 +7779,109 @@
   let activeCompetitions = [];
   let myCompEntries = new Map(); // competitionId -> entry data
 
+  // ==================== COMPETITION LOAD (#274) ====================
+  // The Command Centre never waits on competitions. The step that used to
+  // load them in front of every other panel now only starts the load:
+  //   1. what the last load brought is drawn at once from this device;
+  //   2. the list and the member's entries (all together, not one after
+  //      another) are fetched alongside the other steps;
+  //   3. the line is drawn again when the answer lands.
+  // What is kept: the open competitions and this member's own entries, under
+  // this member's id, for at most COMP_KEEP_MS. Nothing new is sent.
+  const COMP_KEEP_KEY = "KoC_CompKept";
+  const COMP_KEEP_MS = 6 * 60 * 60 * 1000;
+  // Competitions joined, left or team-picked on this page: a load that was
+  // already on its way must not put the older answer back.
+  const compChangedHere = new Set();
+
+  /** The kept competitions for this member, or null (none, another account, too old, Read off). */
+  function readKeptCompetitions(now = Date.now()) {
+    if (!netAllowed("read")) return null;
+    const myId = SafeStorage.get("KoC_MyId", null);
+    const kept = SafeStorage.get(COMP_KEEP_KEY, null);
+    if (!myId || !kept || typeof kept !== "object") return null;
+    if (String(kept.uid) !== String(myId)) return null;
+    const age = now - Number(kept.at);
+    if (!(age >= 0 && age < COMP_KEEP_MS)) return null;
+    if (!Array.isArray(kept.comps) || kept.comps.length === 0 || !Array.isArray(kept.entries)) return null;
+    return kept;
+  }
+
+  function keepCompetitions() {
+    const myId = SafeStorage.get("KoC_MyId", null);
+    if (!myId) return;
+    if (activeCompetitions.length === 0) { SafeStorage.remove(COMP_KEEP_KEY); return; }
+    SafeStorage.set(COMP_KEEP_KEY, { at: Date.now(), uid: String(myId), comps: activeCompetitions, entries: [...myCompEntries] });
+  }
+
+  /** Put the kept competitions in place. True when there is something to draw. */
+  function useKeptCompetitions() {
+    const kept = readKeptCompetitions();
+    if (!kept) return false;
+    activeCompetitions = kept.comps;
+    myCompEntries = new Map(kept.entries.filter((e) => Array.isArray(e) && isRealCompEntry(e[1])));
+    return true;
+  }
+
+  // True when the server answered (even with "none open"); false when it
+  // did not (Read off, server down), and what is on the page stays.
   async function loadActiveCompetitions() {
-    // Fetch all active competitions (API returns array)
     const comps = await auth.apiCall("read", "competitions/active");
-    if (!Array.isArray(comps) || comps.length === 0) {
-      debugLog("ℹ️ No active competitions");
+    if (!Array.isArray(comps)) {
+      debugLog("ℹ️ No answer for the active competitions");
       return false;
     }
-
-    activeCompetitions = Array.isArray(comps) ? comps : [];
 
     // Remove what the old self-reported competitions kept in localStorage
     clearLegacyCompData();
 
-    // Load entries for each competition
-    for (const comp of activeCompetitions) {
-      const entry = await auth.apiCall("read", `competitions/${comp.id}/my-entry`);
-      if (isRealCompEntry(entry)) {
-        myCompEntries.set(comp.id, entry);
-      }
+    if (comps.length === 0) {
+      debugLog("ℹ️ No active competitions");
+      activeCompetitions = [];
+      myCompEntries = new Map();
+      keepCompetitions();
+      return true;
     }
 
-    return activeCompetitions.length > 0;
+    // Every entry at once: the wait is the slowest one, not the sum.
+    const answers = await Promise.all(comps.map((comp) =>
+      Promise.resolve(auth.apiCall("read", `competitions/${comp.id}/my-entry`)).catch(() => null)));
+
+    const entries = new Map();
+    comps.forEach((comp, i) => {
+      if (compChangedHere.has(String(comp.id))) {
+        if (myCompEntries.has(comp.id)) entries.set(comp.id, myCompEntries.get(comp.id));
+      } else if (isRealCompEntry(answers[i])) {
+        entries.set(comp.id, answers[i]);
+      }
+    });
+    activeCompetitions = comps;
+    myCompEntries = entries;
+    keepCompetitions();
+    return true;
   }
+
+  /** The Command Centre step: draw what is kept, load alongside, draw again. */
+  function startCompetitionLoad() {
+    if (useKeptCompetitions()) safeExecute('addCompetitionLine (kept)', () => addCompetitionLine());
+    return loadActiveCompetitions().then((answered) => {
+      if (!answered) return;
+      debugLog(`✅ Loaded ${activeCompetitions.length} active competitions`);
+      return safeExecute('addCompetitionLine', () => {
+        if (activeCompetitions.length === 0) document.getElementById("dc-comp-line")?.remove();
+        else addCompetitionLine();
+      });
+    }).catch((e) => { debugLog("⚠️ Competition load failed", e); });
+  }
+  // ==================== END COMPETITION LOAD ====================
 
   // Team management
   async function joinCompTeam(competitionId, teamId) {
     const result = await auth.apiCall("competitions", `competitions/${competitionId}/join-team`, { team_id: teamId });
     if (isRealCompEntry(result)) {
       myCompEntries.set(competitionId, result);
+      compChangedHere.add(String(competitionId));
+      keepCompetitions();
       return true;
     }
     return false;
@@ -7855,6 +7909,8 @@
       // /toggle may answer with the row or a bare ack; keep a row either way.
       const prev = myCompEntries.get(competition.id) || {};
       myCompEntries.set(competition.id, { ...prev, ...result, enabled: result.enabled !== undefined ? result.enabled : !!join });
+      compChangedHere.add(String(competition.id));
+      keepCompetitions();
       return { ok: true, message: join ? "You joined. You are scored from the competition start." : "You left. Your name is off the standings." };
     }
     return { ok: false, message: result?.error ? `The server refused: ${result.error}` : "The server did not answer. Try again later." };
@@ -13010,13 +13066,6 @@
     }
   }
 
-  // The slim competition line on the Command Centre (#213). Nothing is read from the page
-  // and nothing is sent from here (#165).
-  async function showCompetitionPanels() {
-    if (activeCompetitions.length === 0) return;
-    await safeExecute('addCompetitionLine', () => addCompetitionLine());
-  }
-
   // ==================== ALT WATCH BADGES ====================
   //
   // The alliance's Alt Watch list (the /roster tab) shown where you meet the
@@ -13190,7 +13239,7 @@
 
   // Steps run top to bottom and the order matters: e.g. the Estimated Funds
   // box is drawn before the armory network steps so it never waits, and
-  // competitions load before their capture and panel steps.
+  // competitions only start their load (#274): no step waits on them.
   // `f` names the owning FEATURES entry; an array means the step is a shared
   // feeder that runs while ANY of the listed features is enabled.
   const FEATURE_STEPS = [
@@ -13220,16 +13269,12 @@
     { f: 'sync:missions', label: 'sendMissionLog (report pages, first)', when: () => ['report', 'theftreport'].includes(missionLogSource()), run: () => { sendMissionLog(); } },
     // The sab report just landed on gives the Sab Tracker that sab's exact time.
     { f: 'sab-tracker', label: 'confirmSabLanding', when: () => onPage('inteldetail.php'), run: () => confirmSabLandingStep() },
-    { f: 'slaying-comp', label: 'loadActiveCompetitions', when: () => onPage("base.php"), run: async () => {
-        const hasComps = await loadActiveCompetitions();
-        if (hasComps) {
-          debugLog(`✅ Loaded ${activeCompetitions.length} active competitions`);
-        }
-      } },
+    // #274: not awaited. It draws the line from what this device kept, loads
+    // alongside the steps below and draws the line again itself.
+    { f: 'slaying-comp', label: 'startCompetitionLoad', when: () => onPage("base.php"), run: () => { startCompetitionLoad(); } },
     { f: 'top-stats-panel', label: 'insertTopStatsPanel', when: () => onPage("base.php"), run: () => insertTopStatsPanel() },
     { f: 'core', label: 'collectFromBasePage', when: () => onPage("base.php"), run: () => collectFromBasePage() },
     { f: 'estimated-funds', label: 'fundsReadCommandCentre', when: () => onPage("base.php"), run: () => fundsReadCommandCentre() },
-    { f: 'slaying-comp', label: 'showCompetitionPanels', when: () => onPage("base.php"), run: () => showCompetitionPanels() },
     { f: 'sidebar-calculator', label: 'initSidebarCalculator (sidebar)', when: hasSidebar, run: () => initSidebarCalculator() },
     { f: 'sidebar-calculator', label: 'hookSidebarPopup', when: hasSidebar, run: () => hookSidebarPopup() },
     { f: 'estimated-funds', label: 'fundsReadSidebarGold', when: hasSidebar, run: () => fundsReadSidebarGold() },
