@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KoC Data Centre
 // @namespace    trevo88423
-// @version      3.4.10
+// @version      3.6.2
 // @description  Sweet Revenge alliance tool for Kings of Chaos. Adds display panels and calculators to game pages, and can share the stats you see with the Sweet Revenge roster. Every feature and every data share can be switched off from ⚙ Data Centre in the sidebar.
 // @author       Blackheart
 // @match        https://www.kingsofchaos.com/*
@@ -61,7 +61,7 @@
   // ==================== VERSION CHECK ====================
   // Check if this script version is allowed to run
   const SCRIPT_NAME = 'koc-data-centre';
-  const SCRIPT_VERSION = '3.4.10'; // Must match @version above
+  const SCRIPT_VERSION = '3.6.2'; // Must match @version above
   const API_URL = "https://koc-roster-api-production.up.railway.app";   // the Sweet Revenge server
   // What the API said about the public release: { latestVersion, updateUrl,
   // isLatest }, or null when it could not say. The sidebar box and the ⚙ panel
@@ -2400,6 +2400,140 @@
     return out;
   }
 
+  // ==================== TECH TARGET (#301) ====================
+  // EXP to the end of the era against the final tech you are saving for.
+  // Everything comes from what the page shows now (EXP on hand, Experience
+  // Bank, the era countdown), so a trade, a hit's EXP back or a bonus shows up
+  // on the next page by itself.
+  const TECH_LEVEL_KEY = "KoC_TechLevel";          // { level, at } from safe.php
+  const TECH_TARGET_KEY = "xpTool_techTarget";     // level you are saving for
+  const NATURAL_HITS_KEY = "xpTool_naturalHitsPerDay";
+  const LOGIN_BONUS_ANCHOR_KEY = "xpTool_loginBonusAnchor"; // ms of a day-1 bonus
+  const ERA_END_ESTIMATE_KEY = "xpTool_eraEndEstimate";     // ms, used when the sidebar has no countdown
+  const USE_ALL_TURNS_KEY = "xpTool_useAllTurns";           // #304: every turn is spent by the end
+  const EXTRA_TURNS_KEY = "xpTool_extraTurns";              // #304: bonus turns still to come
+  const REWARDS_UNCLAIMED_KEY = "KoC_RewardsUnclaimed";      // #304: { turns, exp, count, at } from rewards.php
+  const LOGIN_BONUS_CYCLE = [150, 300, 450, 600, 1000, 1200, 2000]; // Daily Login Bonus EXP, days 1–7
+  const LOGIN_BONUS_HOUR_UTC = 22;
+  const DAY_MS = 86400000;
+
+  // "2027-01-30 11:00" or "2027-01-30" (UTC; a date alone means 00:00) → ms, or null.
+  function parseUtcDateTime(text) {
+    const m = /^\s*(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2}))?\s*$/.exec(String(text || ""));
+    if (!m) return null;
+    const [y, mo, d, h = 0, mi = 0] = m.slice(1).map((v) => (v === undefined ? undefined : Number(v)));
+    const ms = Date.UTC(y, mo - 1, d, h || 0, mi || 0);
+    const t = new Date(ms);
+    if (t.getUTCMonth() !== mo - 1 || t.getUTCDate() !== d || (h || 0) > 23 || (mi || 0) > 59) return null;
+    return ms;
+  }
+
+  // The era end to count to: the game's countdown when the sidebar has one,
+  // else the date you set. { ms, source: "countdown" | "estimate" } or null.
+  function eraEndFor(countdownEndSec, estimateMs) {
+    if (countdownEndSec > 0) return { ms: countdownEndSec * 1000, source: "countdown" };
+    if (estimateMs > 0) return { ms: estimateMs, source: "estimate" };
+    return null;
+  }
+
+  const TURNS_PER_MINUTE = 1;                      // attack turns regenerate 1 a minute
+  // EXP back from spending `turns` on hits: 120 per whole hit.
+  function turnsToExp(turns) {
+    return Math.floor(Math.max(0, Number(turns) || 0) / TURNS_PER_ATTACK) * XP_REFUND_PER_ATTACK;
+  }
+
+  // Login bonus EXP paid after `fromMs` up to and including `toMs`. Bonuses
+  // land daily at 22:00 UTC; anchorMs is one that paid the day-1 amount.
+  function loginBonusBetween(fromMs, toMs, anchorMs) {
+    if (!(toMs > fromMs) || !isFinite(anchorMs)) return 0;
+    let k = Math.floor((fromMs - anchorMs) / DAY_MS) + 1; // first payout after fromMs
+    let sum = 0;
+    for (let t = anchorMs + k * DAY_MS; t <= toMs; k++, t += DAY_MS) {
+      if (t > fromMs) sum += LOGIN_BONUS_CYCLE[((k % 7) + 7) % 7];
+    }
+    return sum;
+  }
+
+  // EXP that arrives from `fromMs` to the era end: the per-minute rate, login
+  // bonuses, and the EXP back from natural-turn hits (120 each). With
+  // useAllTurns (#304) every turn that regenerates (1 a minute) is spent:
+  // each 120 turns is a hit and 120 EXP back.
+  function expIncomeBetween(fromMs, endMs, { expPerMin = 6, anchorMs, naturalHitsPerDay = 0, useAllTurns = false }) {
+    const minutes = Math.max(0, Math.floor((endMs - fromMs) / 60000));
+    const income = minutes * expPerMin;
+    const bonus = loginBonusBetween(fromMs, endMs, anchorMs);
+    const natural = useAllTurns
+      ? turnsToExp(minutes * TURNS_PER_MINUTE)
+      : Math.floor(naturalHitsPerDay * XP_REFUND_PER_ATTACK * minutes / MINUTES_PER_DAY);
+    return { minutes, income, bonus, natural, total: income + bonus + natural };
+  }
+
+  // The sidebar block's numbers. null when the current tech or the era end is
+  // unknown, or the target is not above the current level.
+  //   need     EXP from the current tech to the target
+  //   have     EXP on hand + Experience Bank
+  //   byEnd    have + everything still to come
+  //   spare    byEnd − need: the EXP you can trade before the era ends
+  //            (trades of 1,425), or the shortfall when negative
+  //   tradesNow trades you can make right now: the spare, but no more than
+  //            the EXP on hand (Experience Bank EXP can't be traded back)
+  //   bankFrom the latest moment from which the EXP still to come covers the
+  //            whole need on its own: trade freely before it, bank after it
+  //   useAllTurns (#304): every turn is spent by the end — the turns on hand,
+  //            1 a minute to the end, unclaimed reward turns (rewardTurns)
+  //            and extraTurns (bonus turns you expect) all count as EXP back;
+  //            bankFrom counts only the per-minute ones.
+  //   rewardExp unclaimed EXP rewards: counted toward the target (you claim
+  //            them before the end) but not tradeable until claimed.
+  function techTargetSummary({ xp = 0, bank = 0, curLevel, target, nowMs, endMs, expPerMin = 6, anchorMs, naturalHitsPerDay = 0, useAllTurns = false, turns = 0, extraTurns = 0, rewardTurns = 0, rewardExp = 0 }) {
+    const cur = TECH_LADDER.find(t => t.level === curLevel);
+    const tgt = TECH_LADDER.find(t => t.level === target);
+    if (!cur || !tgt || tgt.level <= cur.level || !(endMs > nowMs)) return null;
+    const opts = { expPerMin, anchorMs, naturalHitsPerDay, useAllTurns };
+    const need = tgt.cumExp - cur.cumExp;
+    const have = Math.max(0, Number(xp) || 0) + Math.max(0, Number(bank) || 0) + Math.max(0, Number(rewardExp) || 0);
+    const future = expIncomeBetween(nowMs, endMs, opts);
+    if (useAllTurns) {
+      // Turns pool across the whole era, so count hits once from the sum.
+      const allTurns = Math.max(0, Number(turns) || 0) + future.minutes * TURNS_PER_MINUTE
+        + Math.max(0, Number(rewardTurns) || 0) + Math.max(0, Number(extraTurns) || 0);
+      future.natural = turnsToExp(allTurns);
+      future.total = future.income + future.bonus + future.natural;
+      future.turnsCounted = allTurns;
+    }
+    const byEnd = have + future.total;
+    const spare = byEnd - need;
+    let bankFrom = null;
+    if (expIncomeBetween(nowMs, endMs, opts).total >= need) {
+      // Latest whole minute t with income(t → end) ≥ need (income only falls as t grows).
+      let lo = nowMs, hi = endMs;
+      while (hi - lo > 60000) {
+        const mid = lo + Math.floor((hi - lo) / 120000) * 60000;
+        if (expIncomeBetween(mid, endMs, opts).total >= need) lo = mid; else hi = mid;
+      }
+      bankFrom = lo;
+    }
+    // #306: trades the spare is worth by the era end. With useAllTurns each
+    // trade's 500 turns come back as EXP when used (≈925 net, not 1,425).
+    let trades = 0;
+    if (spare > 0) {
+      if (future.turnsCounted == null) trades = Math.floor(spare / 1425);
+      else {
+        const T = future.turnsCounted, base = turnsToExp(T);
+        while (spare - 1425 * (trades + 1) + turnsToExp(T + 500 * (trades + 1)) - base >= 0) trades++;
+      }
+    }
+    return {
+      curLevel: cur.level, curMult: cur.mult, target: tgt.level, targetName: tgt.name, mult: tgt.mult,
+      need, have, ...future, byEnd, spare,
+      trades,
+      tradeHits: Math.floor(trades * 500 / TURNS_PER_ATTACK),
+      // Banked EXP can't be traded back: only EXP on hand trades now.
+      tradesNow: spare > 0 ? Math.floor(Math.min(spare, Math.max(0, Number(xp) || 0)) / 1425) : 0,
+      bankFrom
+    };
+  }
+
   // ==================== BANKING HISTORY (TREND GRAPH) ====================
 
   // Send a banked-% snapshot from the sidebar box, at most every 30 minutes.
@@ -2562,6 +2696,21 @@
             <button type="button" id="xp-goal-clear" style="font-size:11px;">Clear</button>
           </div>
         </td></tr>
+        <tr><td align="center" style="color:black;">🔬 Tech <span id="xp-tech">—</span> <span id="xp-tech-edit" title="Tech target — the final tech you are saving EXP for" style="cursor:pointer;">✏️</span></td></tr>
+        <tr id="xp-tech-detail" style="display:none;"><td align="center" style="color:black; font-size:11px; line-height:1.3; padding:0 2px;"></td></tr>
+        <tr id="xp-tech-settings" style="display:none;"><td style="color:black; font-size:11px; text-align:left;">
+          <label style="display:block;">Target <select id="xp-tech-in" style="font-size:11px; max-width:100px;"></select></label>
+          <label style="display:block; margin-top:3px;" title="Hits a day on natural turns (each gives 120 EXP back). 0 counts only what you already have.">Natural hits/day <input id="xp-tech-nat-in" type="text" placeholder="0" style="width:34px; font-size:11px;"></label>
+          <label style="display:block; margin-top:3px;" title="Tick if you will use every turn you have and every turn you get (1 a minute) before the era ends. Each 120 turns is a hit and 120 EXP back. Replaces Natural hits/day."><input id="xp-tech-all-in" type="checkbox"> Use all my turns</label>
+          <label style="display:block; margin-top:3px;" title="Bonus turns you know are still coming before the era ends (achievements, rewards). Counted only with Use all my turns.">+ bonus turns <input id="xp-tech-extra-in" type="text" placeholder="0" style="width:52px; font-size:11px;"></label>
+          <label style="display:block; margin-top:3px;" title="Used only when the sidebar has no era countdown (the game's own end date always wins). UTC, like 2027-01-30 11:00 or 2027-01-30.">Era end (UTC) <input id="xp-tech-end-in" type="text" placeholder="YYYY-MM-DD HH:MM" style="width:100px; font-size:11px;"></label>
+          <div id="xp-tech-end-note" style="color:#555; font-size:10px; line-height:1.3;"></div>
+          <label style="display:block; margin-top:3px;" title="Which day of the 7-day Daily Login Bonus you got most recently (1 = 150 EXP … 7 = 2,000 EXP). Bonuses land at 22:00 UTC.">Last bonus day <select id="xp-tech-bonus-in" style="font-size:11px;"></select></label>
+          <div style="margin-top:4px;">
+            <button type="button" id="xp-tech-save" style="font-size:11px;">Save</button>
+            <button type="button" id="xp-tech-clear" style="font-size:11px;">Clear</button>
+          </div>
+        </td></tr>
         <tr><td align="center" style="color:black;">Banked <span id="xp-banked">—</span> <span id="xp-banked-graph" title="Banking % trend over time" style="cursor:pointer;">📈</span></td></tr>
         <tr id="xp-update-row" style="display:none;"><td align="center" style="padding:5px 2px;"></td></tr>
         <tr>
@@ -2641,6 +2790,68 @@
       const parts = el.innerText.split(":");
       if (parts.length < 2) return 0;
       return parseKocNumber(parts[1]) || 0;
+    }
+
+    // #301 Tech target: EXP to the era end vs the final tech you save for.
+    function updateTechTarget(xpVal) {
+      const valEl = document.getElementById("xp-tech");
+      const detailRow = document.getElementById("xp-tech-detail");
+      if (!valEl || !detailRow) return;
+      const target = SafeStorage.get(TECH_TARGET_KEY, 0);
+      const seen = SafeStorage.get(TECH_LEVEL_KEY, null);
+      const span = findEraCountdown();
+      const hide = (text, tip = "") => { valEl.textContent = text; valEl.title = tip; detailRow.style.display = "none"; };
+      if (!target) return hide("— set one");
+      if (!seen || !isFinite(seen.level)) return hide("open Safe once", "Visit the Safe page once so the script knows your current tech level.");
+      const eraEnd = eraEndFor(span ? +span.getAttribute("data-end") : 0, SafeStorage.get(ERA_END_ESTIMATE_KEY, 0));
+      if (!eraEnd) return hide("set era end ✏️", "The sidebar has no era countdown: set an estimated era end with ✏️.");
+      const rewards = SafeStorage.get(REWARDS_UNCLAIMED_KEY, null) || { turns: 0, exp: 0, count: 0 };
+      const s = techTargetSummary({
+        xp: xpVal,
+        bank: getSidebarValue("Experience Bank"),
+        curLevel: seen.level,
+        target,
+        nowMs: Date.now(),
+        endMs: eraEnd.ms,
+        expPerMin: SafeStorage.get(EXP_PER_TURN_KEY, DEFAULT_EXP_PER_TURN),
+        anchorMs: SafeStorage.get(LOGIN_BONUS_ANCHOR_KEY, NaN),
+        naturalHitsPerDay: SafeStorage.get(NATURAL_HITS_KEY, 0),
+        useAllTurns: !!SafeStorage.get(USE_ALL_TURNS_KEY, false),
+        turns: getSidebarValue("Turns"),
+        extraTurns: SafeStorage.get(EXTRA_TURNS_KEY, 0),
+        rewardTurns: rewards.turns,
+        rewardExp: rewards.exp
+      });
+      if (!s) return hide(target <= seen.level ? "reached ✅" : (eraEnd.ms <= Date.now() ? "era over" : "—"),
+        target <= seen.level ? `Current tech ${seen.level}` : `Era end ${new Date(eraEnd.ms).toUTCString()} (${eraEnd.source}) has passed: update it with ✏️.`);
+      valEl.textContent = `${s.target} ×${s.mult.toFixed(2)}`;
+      valEl.title = `${s.targetName}. Current tech ${s.curLevel} (×${s.curMult.toFixed(2)}), seen ${new Date(seen.at).toUTCString()}`;
+      const n = (v) => Math.round(v).toLocaleString();
+      const cellCss = "font-size:10px; line-height:1.4; border:0; padding:0; background:none;";
+      const row = (label, value, tip = "") =>
+        `<tr${tip ? ` title="${tip}"` : ""}><td style="${cellCss} width:1%; white-space:nowrap; text-align:left; padding-right:3px; color:#333;">${label}</td>` +
+        `<td style="${cellCss} text-align:right; color:#000;">${value}</td></tr>`;
+      const when = (ms) => {
+        const d = new Date(ms);
+        return `${d.getUTCDate()}&nbsp;${d.toLocaleString("en-GB", { month: "short", timeZone: "UTC" })} ${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}`;
+      };
+      let rows = row("Need", `<b>${n(s.need)}</b>`, `Tech ${s.curLevel} → ${s.target}`);
+      const endTxt = `${new Date(eraEnd.ms).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+      rows += row(eraEnd.source === "estimate" ? "By end&nbsp;(est.)" : "By end", n(s.byEnd),
+        `Era end ${endTxt} (${eraEnd.source === "countdown" ? "the game's countdown" : "your estimate — set with ✏️"})&#10;On hand + Experience Bank${rewards.exp ? ` + ${n(rewards.exp)} unclaimed reward EXP` : ""} = ${n(s.have)}&#10;+ ${n(s.income)} income (${n(s.minutes)} min left)&#10;+ ${n(s.bonus)} login bonuses${s.turnsCounted != null ? `&#10;+ ${n(s.natural)} back from using all ${n(s.turnsCounted)} turns (on hand + 1 a minute${rewards.turns ? ` + ${n(rewards.turns)} unclaimed reward turns` : ""}${SafeStorage.get(EXTRA_TURNS_KEY, 0) ? " + bonus turns" : ""})` : (s.natural ? `&#10;+ ${n(s.natural)} from natural hits` : "")}`);
+      rows += s.spare >= 0
+        ? row("Spare", `<b style="color:#006400;">${n(s.spare)}</b>`, `EXP above what Tech ${s.target} needs: worth ${s.trades} trade${s.trades === 1 ? "" : "s"} by the era end`)
+        : row("Short", `<b style="color:#8b0000;">${n(-s.spare)}</b>`, `Stop trading: even banking everything leaves you ${n(-s.spare)} EXP short of Tech ${s.target}`);
+      if (s.spare >= 0) rows += row("Trades", `<b>${n(s.trades)}</b>`,
+        `Trades (1,425 EXP for 500 turns) you can make before the era ends and still reach Tech ${s.target}: about ${n(s.tradeHits)} extra hits.${s.turnsCounted != null ? " Use all my turns is on, so each trade's turns come back as EXP when you hit with them (about 925 net a trade)." : ""}&#10;Right now, from EXP on hand: ${s.tradesNow} (Experience Bank EXP can't be traded back).`);
+      if (s.spare >= 0 && !s.bankFrom) rows += row("Bank from", "<b>now</b>",
+        "The EXP still to come no longer covers the need on its own: keep what you hold except the spare.");
+      if (s.bankFrom) rows += row("Bank from", when(s.bankFrom),
+        "UTC. From this moment the EXP still to come covers the whole need on its own: trade freely before it, bank everything after it.");
+      if (rewards.at) rows += row("Rewards", `${n(rewards.turns)}t${rewards.exp ? ` +${n(rewards.exp)}` : ""}`,
+        `Unclaimed on the Rewards page (seen ${new Date(rewards.at).toUTCString()}): ${n(rewards.turns)} turns${s.turnsCounted == null ? " (counted only with Use all my turns)" : ""}, ${n(rewards.exp)} EXP. Open Rewards to refresh.`);
+      detailRow.firstElementChild.innerHTML = `<table style="width:100%; border-collapse:collapse; margin:0; font-size:10px;">${rows}</table>`;
+      detailRow.style.display = "";
     }
 
     function updateXPBox() {
@@ -2734,6 +2945,8 @@
           goalDetailRow.style.display = "";
         }
       }
+
+      updateTechTarget(xpVal);
 
       // Show a "manual" tag when Avg Gold/Atk is a manual override
       const xpGoldManualTag = document.getElementById("xp-gold-manual-tag");
@@ -2978,6 +3191,98 @@
         // Call the save directly. Never .click() the button: a script-made click
         // is an action the player didn't make, which this script must not do.
         if (e.key === "Enter") { e.preventDefault(); saveGoal(); }
+      }));
+    }
+
+    // #301 Tech target settings — ✏️ opens a small panel under the Tech rows.
+    const techEditBtn = document.getElementById("xp-tech-edit");
+    const techSettings = document.getElementById("xp-tech-settings");
+    if (techEditBtn && techSettings) {
+      const tgtIn = document.getElementById("xp-tech-in");
+      const natIn = document.getElementById("xp-tech-nat-in");
+      const bonusIn = document.getElementById("xp-tech-bonus-in");
+      const endIn = document.getElementById("xp-tech-end-in");
+      const allIn = document.getElementById("xp-tech-all-in");
+      const extraIn = document.getElementById("xp-tech-extra-in");
+      const syncAll = () => { natIn.disabled = allIn.checked; extraIn.disabled = !allIn.checked; };
+      allIn.addEventListener("change", syncAll);
+      const endNote = document.getElementById("xp-tech-end-note");
+      // The 22:00 UTC payout that has most recently passed.
+      const lastPayout = () => {
+        const now = Date.now(), d = new Date(now);
+        let t = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), LOGIN_BONUS_HOUR_UTC);
+        if (t > now) t -= DAY_MS;
+        return t;
+      };
+      techEditBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        if (techSettings.style.display !== "none") { techSettings.style.display = "none"; return; }
+        const seen = SafeStorage.get(TECH_LEVEL_KEY, null);
+        const from = seen && isFinite(seen.level) ? seen.level + 1 : 1;
+        const cur = SafeStorage.get(TECH_TARGET_KEY, 0);
+        tgtIn.textContent = "";
+        for (const t of TECH_LADDER) {
+          if (t.level < from) continue;
+          const o = document.createElement("option");
+          o.value = String(t.level);
+          o.textContent = `${t.level} ×${t.mult.toFixed(2)}`;
+          o.title = t.name;
+          if (t.level === cur) o.selected = true;
+          tgtIn.appendChild(o);
+        }
+        natIn.value = String(SafeStorage.get(NATURAL_HITS_KEY, 0) || "");
+        allIn.checked = !!SafeStorage.get(USE_ALL_TURNS_KEY, false);
+        extraIn.value = String(SafeStorage.get(EXTRA_TURNS_KEY, 0) || "");
+        syncAll();
+        const est = SafeStorage.get(ERA_END_ESTIMATE_KEY, 0);
+        endIn.value = est > 0 ? new Date(est).toISOString().slice(0, 16).replace("T", " ") : "";
+        const span = findEraCountdown();
+        endNote.textContent = span
+          ? `Using the game's countdown (${new Date(+span.getAttribute("data-end") * 1000).toISOString().slice(0, 16).replace("T", " ")}); your date applies when there is none.`
+          : "No era countdown on this page: your date is used.";
+        bonusIn.textContent = "";
+        LOGIN_BONUS_CYCLE.forEach((exp, i) => {
+          const o = document.createElement("option");
+          o.value = String(i + 1);
+          o.textContent = `${i + 1} (${exp.toLocaleString()})`;
+          bonusIn.appendChild(o);
+        });
+        const anchor = SafeStorage.get(LOGIN_BONUS_ANCHOR_KEY, NaN);
+        if (isFinite(anchor)) {
+          const k = Math.round((lastPayout() - anchor) / DAY_MS);
+          bonusIn.value = String((((k % 7) + 7) % 7) + 1);
+        }
+        techSettings.style.display = "";
+      });
+      const saveTech = () => {
+        const nat = natIn.value.trim() === "" ? 0 : Number(natIn.value.trim());
+        if (!isFinite(nat) || nat < 0 || nat > 100) { alert("Natural hits/day: enter a number from 0 to 100."); return; }
+        SafeStorage.set(TECH_TARGET_KEY, Number(tgtIn.value) || 0);
+        const endText = endIn.value.trim();
+        const endMs = endText === "" ? 0 : parseUtcDateTime(endText);
+        if (endMs === null) { alert("Era end: enter a UTC date like 2027-01-30 11:00 or 2027-01-30, or leave it blank."); return; }
+        const extraText = extraIn.value.trim();
+        const extra = extraText === "" ? 0 : parseKocNumber(extraText);
+        if (!(extra >= 0)) { alert("Bonus turns: enter a number like 5000, or leave it blank."); return; }
+        SafeStorage.set(NATURAL_HITS_KEY, nat);
+        SafeStorage.set(USE_ALL_TURNS_KEY, allIn.checked);
+        SafeStorage.set(EXTRA_TURNS_KEY, extra);
+        SafeStorage.set(ERA_END_ESTIMATE_KEY, endMs);
+        // The day picked is the last bonus paid, so day 1 was (day − 1) payouts earlier.
+        SafeStorage.set(LOGIN_BONUS_ANCHOR_KEY, lastPayout() - (Number(bonusIn.value) - 1) * DAY_MS);
+        techSettings.style.display = "none";
+        updateXPBox();
+      };
+      document.getElementById("xp-tech-save").addEventListener("click", (e) => { e.preventDefault(); saveTech(); });
+      document.getElementById("xp-tech-clear").addEventListener("click", (e) => {
+        e.preventDefault();
+        SafeStorage.set(TECH_TARGET_KEY, 0);
+        techSettings.style.display = "none";
+        updateXPBox();
+      });
+      [natIn, endIn, extraIn].forEach((el) => el.addEventListener("keydown", (e) => {
+        // Call the save directly; never .click() a button from script.
+        if (e.key === "Enter") { e.preventDefault(); saveTech(); }
       }));
     }
 
@@ -9415,6 +9720,41 @@
     { level: 43, name: 'Obi Bon Kenobi', cumExp: 812790, mult: 8.15 }
   ];
 
+  // #304: unclaimed rewards on rewards.php — each CLAIM button (class
+  // reward_claim) with the amount in the cell before it ("1,000 Turns",
+  // "5,000 EXP"). Read-only; a claim reloads the page, so the next read drops it.
+  function readUnclaimedRewards(doc = document) {
+    let turns = 0, exp = 0, count = 0;
+    // Only a button that says exactly CLAIM (green): LOCKED and CLAIMED are skipped.
+    for (const btn of doc.querySelectorAll('input[type="submit"], input[type="button"], button')) {
+      if (!/^claim$/i.test((btn.value || btn.textContent || '').trim())) continue;
+      let td = btn.closest('td'), amt = td && td.previousElementSibling;
+      while (amt && amt.tagName !== 'TD') amt = amt.previousElementSibling;
+      const text = (amt && amt.textContent || '').replace(/\s+/g, ' ');
+      const t = /([\d,]+)\s*Turns/i.exec(text), e = /([\d,]+)\s*EXP/i.exec(text);
+      if (t) { turns += Number(t[1].replace(/,/g, '')); count++; }
+      else if (e) { exp += Number(e[1].replace(/,/g, '')); count++; }
+    }
+    return { turns, exp, count };
+  }
+  function captureRewards() {
+    if (!document.querySelector('input.reward_claim, input.reward_notel')) return; // not the rewards table
+    SafeStorage.set(REWARDS_UNCLAIMED_KEY, { ...readUnclaimedRewards(), at: Date.now() });
+  }
+
+  // #301: remember the current tech level for the sidebar Tech target. The
+  // Safe's "Stats After Upgrading Tech" header names the current and next tech.
+  function captureTechLevel() {
+    const headerTh = [...document.querySelectorAll('th')]
+      .find(th => th.textContent.includes('Stats After Upgrading Tech'));
+    if (!headerTh) return;
+    const names = [...headerTh.querySelectorAll('font.stattech')].map(f => f.textContent.trim().toLowerCase());
+    const nextIdx = TECH_LADDER.findIndex(t => t.name.toLowerCase() === names[1]);
+    const idx = nextIdx > 0 ? nextIdx - 1 : TECH_LADDER.findIndex(t => t.name.toLowerCase() === names[0]);
+    if (idx < 0) { debugLog('[TechTarget] Unknown tech names:', names); return; }
+    SafeStorage.set(TECH_LEVEL_KEY, { level: TECH_LADDER[idx].level, at: Date.now() });
+  }
+
   function enhanceTechLevelPicker() {
     const headerTh = [...document.querySelectorAll('th')]
       .find(th => th.textContent.includes('Stats After Upgrading Tech'));
@@ -10316,6 +10656,148 @@
         debugLog('⚠️ Sab Tracker: failed to relativize a timestamp', err);
       }
     }
+  }
+
+  // ==================== TIMESTAMP AGES (#285) ====================
+  //
+  // Game timestamps ("YYYY-MM-DD HH:MM:SS", KoC server time) are hard to read
+  // at a glance: beside every one on a game page, a short coloured age such as
+  // "(14h ago)", same colours as "You last sabbed". The game's own text stays.
+  // Left alone: the sidebar's live Server Time clock (it ticks), the "You last
+  // sabbed/poisoned/stole" stamps the Sabotage Tracker already turns into ages,
+  // form fields and scripts, and stamps already labelled.
+  const TS_AGE_SKIP_ROW = /Server Time|You last (sabbed|poisoned|stole)|last successful|First sab/i;
+
+  // The age is drawn by CSS (::after from data-dc-age), so the page's text —
+  // what the intel-file, log and report collectors read, some of them after
+  // this step — stays exactly as the game wrote it.
+  const TS_AGE_CLASS = { '#6f6': 'g', '#ff6': 'y', '#f90': 'o', '#f44': 'r' };
+
+  function ensureTimestampAgeStyle() {
+    if (document.getElementById('dc-ts-age-style')) return;
+    const st = document.createElement('style');
+    st.id = 'dc-ts-age-style';
+    st.textContent = '.dc-ts::after{content:attr(data-dc-age);font-weight:bold;white-space:nowrap}' +
+      '.dc-ts-g::after{color:#6f6}.dc-ts-y::after{color:#ff6}.dc-ts-o::after{color:#f90}.dc-ts-r::after{color:#f44}';
+    (document.head || document.documentElement).appendChild(st);
+  }
+
+  function addTimestampAges() {
+    const re = /\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/g;
+    const clock = findServerTimeLeaf();
+    const nodes = [];
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);
+    let t;
+    while ((t = walker.nextNode())) {
+      const v = t.nodeValue || '';
+      if (v.length > 400 || !/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(v)) continue;
+      const el = t.parentElement;
+      if (!el || el.closest('script, style, textarea, select, option, .dc-ts')) continue;
+      if (clock && (el === clock || clock.contains(el) || el.contains(clock))) continue;
+      const row = el.closest('tr, p, li') || el;
+      if (TS_AGE_SKIP_ROW.test(row.textContent || '')) continue;
+      nodes.push(t);
+    }
+    if (!nodes.length) return;
+    ensureTimestampAgeStyle();
+    const now = Date.now();
+    let n = 0;
+    for (const node of nodes) {
+      const v = node.nodeValue;
+      const frag = document.createDocumentFragment();
+      let last = 0, m;
+      re.lastIndex = 0;
+      while ((m = re.exec(v))) {
+        const ms = Date.parse(convertKoCServerTimeToUTC(m[0]));
+        if (isNaN(ms)) continue;
+        const age = sabAgeInfo(now - ms);
+        frag.appendChild(document.createTextNode(v.slice(last, m.index)));
+        const span = document.createElement('span');
+        span.className = `dc-ts dc-ts-${TS_AGE_CLASS[age.color] || 'g'}`;
+        span.setAttribute('data-dc-age', ` (${age.text})`);
+        span.textContent = m[0];
+        frag.appendChild(span);
+        last = m.index + m[0].length;
+        n++;
+      }
+      if (!last) continue;
+      frag.appendChild(document.createTextNode(v.slice(last)));
+      node.parentNode.replaceChild(frag, node);
+    }
+    if (n) debugLog(`🕒 Timestamp ages: ${n} labelled`);
+  }
+
+  // ==================== RECON ROWS (#281) ====================
+  //
+  // Two rows under the game's own "Mission Attempts n / 30" line in the
+  // Reconnaissance Mission box: your successful recons on this target in the
+  // last 24h with when you last reconned, and a one-line history with a link
+  // to the target's intel file. The game's own n is the attempt count; the
+  // server only tells us which of yours worked (the alliance API's recon log
+  // plus the intel-file rows your Mission history share sent). Opening the
+  // intel file is the "update" button: aborted recons appear after that.
+  // The intel file is a link only — never fetched by the script.
+
+  function reconRowCell(colspan, html) {
+    // common.css styles every td (10pt, white, border): style the cell inline.
+    return `<td colspan="${colspan}" style="text-align:center; padding:5px 4px; font-size:9pt; color:#fff; border:0; border-bottom:1px solid #2e2e2e; border-left:3px solid #4a7a4a;">${html}</td>`;
+  }
+
+  function reconAgeHtml(iso, extra) {
+    const ms = Date.parse(iso);
+    if (isNaN(ms)) return '';
+    const age = sabAgeInfo(Date.now() - ms);
+    const server = convertUTCToKoCServerTime(new Date(ms).toISOString());
+    return `<span style="color:${age.color}; font-weight:bold; cursor:help;" title="${server} (server time)${extra ? ' — ' + extra : ''}">${age.text}</span>`;
+  }
+
+  async function initReconRows() {
+    if (document.getElementById('dc-recon-rows')) return;
+    const targetId = attackPageTargetId();
+    if (!targetId) return;
+    const attemptsRow = findRowByText(/Mission Attempts\s*[\d,]+\s*\/\s*[\d,]+/i);
+    if (!attemptsRow) return;
+    const m = (attemptsRow.textContent || '').match(/Mission Attempts\s*([\d,]+)\s*\/\s*([\d,]+)/i);
+    const gameAttempts = m ? parseInt(m[1].replace(/,/g, ''), 10) : null;
+
+    const token = await auth.getToken();
+    if (!token) return;
+    let data;
+    try {
+      const resp = await netFetch('read', `${API_URL}/api/war-room/my-recons/${encodeURIComponent(targetId)}`, {
+        headers: { "Authorization": "Bearer " + token, "X-Script-Name": SCRIPT_NAME, "X-Script-Version": SCRIPT_VERSION }
+      });
+      if (!resp || !resp.ok) { debugLog('🔭 Recon rows: no data', resp && resp.status); return; }
+      data = await resp.json();
+    } catch (err) {
+      debugLog('🔭 Recon rows: server not reached', err);
+      return;
+    }
+    if (!data || !Array.isArray(data.recons) || document.getElementById('dc-recon-rows')) return;
+
+    const cols = Math.max(1, ...[...attemptsRow.parentElement.rows].map(r =>
+      [...r.cells].reduce((n, c) => n + (c.colSpan || 1), 0)));
+    const sep = '<span style="color:#666; margin:0 10px;">|</span>';
+    const denom = gameAttempts != null ? gameAttempts : data.attempts;
+    const last = data.lastAt ? reconAgeHtml(data.lastAt) : '<span style="color:#999;">Never</span>';
+    const row1 = `Successful: ${data.successes} / ${denom}${sep}You last reconned: ${last}`;
+
+    const SHOWN = 8;
+    const parts = data.recons.slice(0, SHOWN).map(r => r.result === 'aborted'
+      ? `${reconAgeHtml(r.at, 'aborted')} <span style="color:#999;">aborted</span>`
+      : `${reconAgeHtml(r.at, 'success')} <span style="color:#6f6;">&#10003;</span>`);
+    if (data.recons.length > SHOWN) parts.push(`<span style="color:#999;">+${data.recons.length - SHOWN} more</span>`);
+    const history = parts.length ? parts.join(' <span style="color:#666;">&middot;</span> ') : '<span style="color:#999;">none</span>';
+    const link = `<a href="intelfile.php?asset_id=${encodeURIComponent(targetId)}" style="color:#8fd98f;" title="Your recons and sabs on this player. Opening it also brings in aborted recons here.">Intel file &raquo;</a>`;
+    const row2 = `<span style="color:#8fd98f;">Last 24h:</span> ${history}${sep}${link}`;
+
+    const tr1 = document.createElement('tr');
+    tr1.id = 'dc-recon-rows';
+    tr1.innerHTML = reconRowCell(cols, row1);
+    const tr2 = document.createElement('tr');
+    tr2.innerHTML = reconRowCell(cols, row2);
+    attemptsRow.after(tr1, tr2);
+    debugLog(`🔭 Recon rows drawn for ${targetId}`, data);
   }
 
   /** Scrape the sab-related numbers KoC renders on attack.php?id=… */
@@ -12607,7 +13089,7 @@
     {
       id: 'sidebar-calculator', group: 'Everywhere',
       name: 'Sidebar XP→Turns calculator',
-      desc: 'The calculator box under the sidebar: how many attacks your Experience and Attack Turns are worth, projected gold from them, your banked-% pill with trend graph (📈), the ✏️ manual average-gold override, and the SR logo (click it for the feature-settings popup) with the Login/Logout button. Clicking the box title opens a pop-up calculator.',
+      desc: 'The calculator box under the sidebar: how many attacks your Experience and Attack Turns are worth, projected gold from them, the 🔬 Tech target (the EXP you will have by the era end against the final tech you save for, how many trades are spare now, and when to start banking; optionally counting the EXP back from using all your turns and your unclaimed Rewards), your banked-% pill with trend graph (📈), the ✏️ manual average-gold override, and the SR logo (click it for the feature-settings popup) with the Login/Logout button. Clicking the box title opens a pop-up calculator.',
       note: 'Uses the average gold calibrated by the Attack log enhancer, and attack-log visits for gold lost. The 📈 trend graph needs Read from the server; your own snapshots are sent only while the "Banked % snapshots" share is on.'
     },
     {
@@ -12621,6 +13103,18 @@
       name: 'Sabotage Tracker',
       desc: 'On attack pages: sab and revenge-sab attempts left on the target in the rolling 24h window, a countdown until your next slot opens, damage left before the target is maxed, and colour-coded ages on "You last sabbed" timestamps. Quietly records sab missions you fire by hand, takes each one\'s exact time from the sab report you land on, and reads the target\'s Intelligence file for exact times. A press the game refuses (\'maximum sabotage attempts\', or a maxed target) is not counted as an attempt. An attempt it never saw counts from the moment you opened the page, so that countdown reads "≤" (at the latest) — late rather than early; the page\'s "First sab" time is a first successful sab and the page never says whose, so nothing is timed from it.',
       note: 'Your log of sab attempts stays in your own browser. The target\'s two cap numbers are sent only while the "Sabotage caps" share is on.'
+    },
+    {
+      id: 'timestamp-ages', group: 'Everywhere',
+      name: 'Ages beside timestamps',
+      desc: 'Beside every game timestamp (Intelligence file, logs, reports and anywhere else one appears), a short colour-coded age such as "(14h ago)", so you can read them at a glance. Green under 6 hours, yellow under a day, orange under 3 days, red after that. The sidebar Server Time clock is left alone.',
+      note: 'Display only. Nothing is sent.'
+    },
+    {
+      id: 'recon-rows', group: 'Everywhere',
+      name: 'Your recons on attack pages',
+      desc: 'On attack pages, two rows under the game’s own "Mission Attempts" line: how many of your recons on this player worked in the last 24 hours and when you last reconned them, then each recon as a colour-coded age (✓ or aborted) and a link to their Intelligence file. Opening that file brings aborted recons in.',
+      note: 'Needs Read from the server. Shows only your own recons, from the official alliance log and the Intelligence files you open.'
     },
     {
       id: 'armory-pct-ratings', group: 'Everywhere', defaultOff: true,
@@ -13275,6 +13769,9 @@
     { f: 'top-stats-panel', label: 'insertTopStatsPanel', when: () => onPage("base.php"), run: () => insertTopStatsPanel() },
     { f: 'core', label: 'collectFromBasePage', when: () => onPage("base.php"), run: () => collectFromBasePage() },
     { f: 'estimated-funds', label: 'fundsReadCommandCentre', when: () => onPage("base.php"), run: () => fundsReadCommandCentre() },
+    // #301: before the sidebar box, so a Safe visit counts on that same page
+    { f: 'sidebar-calculator', label: 'captureTechLevel', when: () => onPage("safe.php"), run: () => captureTechLevel() },
+    { f: 'sidebar-calculator', label: 'captureRewards', when: () => onPage("rewards.php"), run: () => captureRewards() },
     { f: 'sidebar-calculator', label: 'initSidebarCalculator (sidebar)', when: hasSidebar, run: () => initSidebarCalculator() },
     { f: 'sidebar-calculator', label: 'hookSidebarPopup', when: hasSidebar, run: () => hookSidebarPopup() },
     { f: 'estimated-funds', label: 'fundsReadSidebarGold', when: hasSidebar, run: () => fundsReadSidebarGold() },
@@ -13306,6 +13803,7 @@
     { f: 'sync:battlefield', label: 'battlefieldObserver', when: () => onPage("battlefield.php"), run: () => startBattlefieldObserver() },
     { f: 'sync:attack-pages', label: 'collectTIVFromAttackPage', when: () => onPage("attack.php"), run: () => collectTIVFromAttackPage() },
     { f: 'sab-tracker', label: 'initSabTracker', when: () => onPage("attack.php"), run: () => initSabTracker() },
+    { f: 'recon-rows', label: 'initReconRows', when: () => onPage("attack.php"), run: () => initReconRows() },
     { f: 'spy-count-buttons', label: 'initSpyCountButtons', when: () => onPage("attack.php"), run: () => initSpyCountButtons() },
     { f: 'sync:sab-caps', label: 'sendSabCaps', when: () => onPage("attack.php"), run: () => sendSabCaps() },
     // (sendTargetCheck runs first on attack.php — see the top of this list.)
@@ -13355,6 +13853,8 @@
     { f: ['rank-up-costs', 'gpp-panel', 'stat-reshuffler', 'armory-sliders', 'attack-alternative'], label: 'collectSkillLevels', when: () => onPage("upgrades.php"), run: () => collectSkillLevels() },
     { f: 'upgrade-timers', label: 'addUpgradeReadyRows', when: () => onPage("upgrades.php"), run: () => addUpgradeReadyRows() },
     { f: 'sidebar-calculator', label: 'collectGoldUpgrades', when: () => onPage("upgrades.php"), run: () => collectGoldUpgrades() },
+    // Labels timestamps the steps above drew too (#285).
+    { f: 'timestamp-ages', label: 'addTimestampAges', when: () => true, run: () => addTimestampAges() },
     // Last, so every step above reads the ratings as the game drew them
     { f: 'armory-pct-ratings', label: 'showArmoryPctOnRatings', when: () => !OTHER_PLAYER_PAGES.some(onPage), run: () => showArmoryPctOnRatings() }
   ];
