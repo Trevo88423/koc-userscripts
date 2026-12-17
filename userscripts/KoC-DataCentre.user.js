@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KoC Data Centre
 // @namespace    trevo88423
-// @version      3.6.2
+// @version      3.6.3
 // @description  Sweet Revenge alliance tool for Kings of Chaos. Adds display panels and calculators to game pages, and can share the stats you see with the Sweet Revenge roster. Every feature and every data share can be switched off from ⚙ Data Centre in the sidebar.
 // @author       Blackheart
 // @match        https://www.kingsofchaos.com/*
@@ -61,7 +61,7 @@
   // ==================== VERSION CHECK ====================
   // Check if this script version is allowed to run
   const SCRIPT_NAME = 'koc-data-centre';
-  const SCRIPT_VERSION = '3.6.2'; // Must match @version above
+  const SCRIPT_VERSION = '3.6.3'; // Must match @version above
   const API_URL = "https://koc-roster-api-production.up.railway.app";   // the Sweet Revenge server
   // What the API said about the public release: { latestVersion, updateUrl,
   // isLatest }, or null when it could not say. The sidebar box and the ⚙ panel
@@ -3604,11 +3604,19 @@
           .find(a => a.href.match(/id=(\d+)/)?.[1] === id);
         const name = nameLink?.textContent.trim() || "";
 
-        // Alliance: the alliances.php link in the alliance column (empty for
-        // unallied players — leave existing DB value untouched)
+        // Alliance: the alliances.php link in the alliance column. An empty
+        // cell means no alliance, and that is sent as 'none' so the roster can
+        // record somebody leaving (#316; empty values are never sent). Only on
+        // a row that lines up with the header and whose own name was found:
+        // a half-drawn row must never read as "left their alliance".
         let alliance = "";
         if (aligned && colIndex.alliance != null) {
-          alliance = cells[colIndex.alliance]?.querySelector("a[href*='alliances.php']")?.textContent.trim() || "";
+          const allianceCell = cells[colIndex.alliance];
+          alliance = allianceCell?.querySelector("a[href*='alliances.php']")?.textContent.trim() || "";
+          if (!alliance && name && allianceCell && !allianceCell.querySelector("a") &&
+              !(allianceCell.textContent || "").replace(/ /g, " ").trim()) {
+            alliance = "none";
+          }
         }
 
         const rank = (aligned && colIndex.rank != null) ? (cells[colIndex.rank]?.innerText.trim() || "") : "";
@@ -3791,7 +3799,9 @@
         // The game hides the name on some rows; the id still identifies them,
         // so never write an empty name over a good one.
         name: nameLink && nameLink.textContent.trim() ? nameLink.textContent.trim() : null,
-        alliance: allianceText && !/^no alliance$/i.test(allianceText) ? allianceText : null,
+        // "No alliance" is the page saying so outright: sent as 'none' so the
+        // roster can record somebody leaving (#316). No text at all stays null.
+        alliance: !allianceText ? null : /^no alliance$/i.test(allianceText) ? 'none' : allianceText,
         sentry,
         sentryAgeMs: sentryHint ? v4Age(sentryCell) : ageMs(tailText(sentryCell) || sentryText),
         weapon: ((tds[col.weapon] || {}).textContent || '').trim() || null,
@@ -4543,6 +4553,8 @@
     const info = readStatsInfoTable();
     if (info.race) { stats.race = info.race; stats.raceTime = now; }
     if (info.rank) { stats.rank = info.rank; stats.rankTime = now; }
+    // Alliance, or 'none' when the profile says None (#316)
+    if (info.alliance) stats.alliance = info.alliance;
     // Fortification is never in recons; this box is the only place it shows (#184)
     if (info.fortification) { stats.fortification = info.fortification; stats.fortificationTime = now; }
     // Alt Watch: commander chain, signup time, previous-era rank
@@ -4602,9 +4614,10 @@
    *   Name: … | Alliance: … | Race: Dwarves | Nobody tosses a Dwarf! | Rank: 121
    *
    * Race, rank, Fortifications and the Alt Watch lines are taken (Fortification
-   * is in no recon, #184). Name and alliance are deliberately left
-   * alone — those have their own trusted collectors, and a bad scrape of the
-   * name field would overwrite the roster's name.
+   * is in no recon, #184). The name is deliberately left alone — it has its
+   * own trusted collectors, and a bad scrape would overwrite the roster's name.
+   * Alliance is read (#316): the row's own alliances.php link, or 'none' when
+   * the row says None, which is how the roster learns somebody left.
    */
   function readStatsInfoTable() {
     const out = {};
@@ -4615,6 +4628,16 @@
       if (cells.length < 2) continue;
       const label = (cells[0].innerText || '').trim().toLowerCase();
       const value = (cells[1].innerText || '').trim();
+      // Alliance first: with an alliance the name is a link inside the LABEL
+      // cell and the value cell is only the alliance image; with none the
+      // value cell reads "None". 'none' is sent because empty values are not.
+      if (label.startsWith('alliance:')) {
+        const link = row.querySelector("a[href*='alliances.php']");
+        const allianceName = link ? (link.textContent || '').trim() : '';
+        if (allianceName && allianceName.length <= 60) out.alliance = allianceName;
+        else if (!link && label === 'alliance:' && /^none$/i.test(value)) out.alliance = 'none';
+        continue;
+      }
       if (!value) continue;
       // "Dwarves | Nobody tosses a Dwarf!" — keep the race, drop the flavour text
       if (label === 'race:') {
